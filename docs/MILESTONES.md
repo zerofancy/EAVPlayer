@@ -139,8 +139,9 @@
   - `EavSeekMap`：chunk 表 `startUs` 二分 → 逻辑字节偏移（`SeekPoint(timeUs, position)`）
   - 逐样本：14B 分帧 → `sampleData`/`sampleMetadata`（pts + KEY_FRAME 标志）
   - `seek(position, timeUs)`：position==0 重读头；否则输入必在块首，顺序读续上
-- [x] `PlayerActivity`（media3 `ProgressiveMediaSource.Factory` + `PlayerView`）+
-      MainActivity「播放本地 EAV」入口（`.key` sidecar 提供 content key）
+- [x] 单 Activity 纯 Jetpack Compose UI（`MainActivity` + `ConsoleScreen` + `PlayerScreen`）：
+      Media3 `ProgressiveMediaSource.Factory` + `PlayerSurface`（`media3-ui-compose`），
+      Compose 播放控制栏（播放/暂停、±10s、拖动进度条、时间显示、返回与横屏全屏控制）+ `.key` sidecar 本地播入口
 - [x] JVM 单测（`app` 11 个 + `eav-core` `AvccSampleToAnnexBTest` 7 个）：
   逻辑流逐字节、跨块小缓冲读、seek 切片、错钥拒绝、截断容错、
   Format/csd 逐字节对账、样本顺序/pts/关键帧/Annex-B 起始码、seekMap 时间→偏移、seek 后不重读头、sniff 拒绝
@@ -170,7 +171,7 @@
 - [ ] 设备密钥升级：API 33+ 在 AndroidKeyStore 内生成 X25519（TEE），`decap` lambda 换成
       `KeyAgreement("X25519", "AndroidKeyStore")`，私钥不出安全硬件
 - [ ] 正式媒体库 UI：列表/封面缩略图（缩略图同样加密存储，Coil 自定义 Fetcher 解密）
-- [ ] 播放页：Media3 `PlayerView`、进度条、音量/亮度手势
+- [ ] 播放页增强（纯 Compose + `PlayerSurface`）：音量/亮度/滑动快进手势、倍速与画面比例切换
 
 **验收**：飞行模式下播放已缓存视频；抓包看不到明文内容与密钥。
 

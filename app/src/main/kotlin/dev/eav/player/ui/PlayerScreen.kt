@@ -1,0 +1,486 @@
+package dev.eav.player.ui
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.net.Uri
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.compose.PlayerSurface
+import androidx.media3.ui.compose.SURFACE_TYPE_SURFACE_VIEW
+import dev.eav.core.hexToBytes
+import dev.eav.player.player.EavDataSource
+import dev.eav.player.player.EavExtractor
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.delay
+
+/**
+ * 本地 .eav 播放页（纯 Jetpack Compose + Media3 官方 [PlayerSurface]）：
+ * - 读取同名 `.key` sidecar（32 字节 hex content key）
+ * - 经 [EavDataSource]（解密）+ [EavExtractor]（解析）喂给 [ExoPlayer]
+ * - 全部播放控制（返回、播放/暂停、快进/快退 10s、拖动进度条、时间显示）均由 Compose 实现
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun PlayerScreen(
+    path: String,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // 校验文件与 .key sidecar
+    val loadResult = remember(path) { loadLocalEav(path) }
+    val errorMsg = loadResult.error
+    if (errorMsg != null) {
+        PlayerErrorScreen(message = errorMsg, onBack = onBack)
+        return
+    }
+    val eavFile = loadResult.eavFile!!
+    val contentKey = loadResult.contentKey!!
+
+    // 进入播放页自动切换横屏 + 隐藏系统栏 + 保持常亮，退出还原
+    DisposableEffect(context) {
+        val activity = context.findActivity()
+        val window = activity?.window
+        val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        insetsController?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        insetsController?.hide(WindowInsetsCompat.Type.systemBars())
+
+        onDispose {
+            insetsController?.show(WindowInsetsCompat.Type.systemBars())
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            activity?.requestedOrientation = prevOrientation
+        }
+    }
+
+    val player = remember(path) {
+        ExoPlayer.Builder(context.applicationContext).build().apply {
+            val mediaSource = ProgressiveMediaSource.Factory(
+                DataSource.Factory { EavDataSource(eavFile, contentKey) },
+                EavExtractor.FACTORY,
+            ).createMediaSource(MediaItem.fromUri(Uri.fromFile(eavFile).toString()))
+            setMediaSource(mediaSource)
+            prepare()
+            playWhenReady = true
+        }
+    }
+
+    var isPlaying by remember(player) { mutableStateOf(true) }
+    var playbackState by remember(player) { mutableIntStateOf(Player.STATE_BUFFERING) }
+    var durationMs by remember(player) { mutableLongStateOf(0L) }
+    var positionMs by remember(player) { mutableLongStateOf(0L) }
+    var videoAspectRatio by remember(player) { mutableFloatStateOf(16f / 9f) }
+    var playbackError by remember(player) { mutableStateOf<String?>(null) }
+
+    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsTick by remember { mutableIntStateOf(0) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubPositionMs by remember { mutableLongStateOf(0L) }
+
+    // 监听 ExoPlayer 状态并在离开页面时释放
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(state: Int) {
+                playbackState = state
+                if (player.duration > 0L) durationMs = player.duration
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoAspectRatio =
+                        (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                playbackError = error.localizedMessage ?: error.errorCodeName
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+
+    // 切后台时自动暂停
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                player.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 定时同步进度与总时长
+    LaunchedEffect(player) {
+        while (true) {
+            if (!isScrubbing) {
+                positionMs = player.currentPosition.coerceAtLeast(0L)
+            }
+            if (player.duration > 0L) {
+                durationMs = player.duration
+            }
+            delay(250L)
+        }
+    }
+
+    // 播放中自动隐藏控制栏
+    LaunchedEffect(controlsVisible, isPlaying, isScrubbing, controlsTick) {
+        if (controlsVisible && isPlaying && !isScrubbing) {
+            delay(4000L)
+            controlsVisible = false
+        }
+    }
+
+    val shownPosMs = if (isScrubbing) scrubPositionMs else positionMs
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {
+                controlsVisible = !controlsVisible
+                if (controlsVisible) controlsTick++
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        // Media3 官方 Compose 视频渲染表面
+        PlayerSurface(
+            player = player,
+            surfaceType = SURFACE_TYPE_SURFACE_VIEW,
+            modifier = Modifier.aspectRatio(videoAspectRatio.coerceIn(0.25f, 4f)),
+        )
+
+        // 缓冲指示
+        if (playbackState == Player.STATE_BUFFERING && playbackError == null) {
+            CircularProgressIndicator(
+                color = Color.White,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+
+        // 播放错误提示
+        playbackError?.let { err ->
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .background(Color.Black.copy(alpha = 0.78f), MaterialTheme.shapes.medium)
+                    .padding(20.dp),
+            ) {
+                Text("播放失败：$err", color = Color.White)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onBack) { Text("返回") }
+            }
+        }
+
+        // Compose 播放控制覆盖层
+        AnimatedVisibility(
+            visible = controlsVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                // 顶部栏：返回 + 文件名
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.7f), Color.Transparent),
+                            ),
+                        )
+                        .safeDrawingPadding()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回",
+                            tint = Color.White,
+                        )
+                    }
+                    Text(
+                        text = eavFile.name,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                // 中央控制：快退 10s / 播放暂停 / 快进 10s
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.align(Alignment.Center),
+                ) {
+                    IconButton(
+                        onClick = {
+                            val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                            player.seekTo(target)
+                            positionMs = target
+                            controlsTick++
+                        },
+                        modifier = Modifier
+                            .size(52.dp)
+                            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Replay10,
+                            contentDescription = "快退 10 秒",
+                            tint = Color.White,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (player.isPlaying) {
+                                player.pause()
+                            } else {
+                                if (player.playbackState == Player.STATE_ENDED) {
+                                    player.seekTo(0L)
+                                }
+                                player.play()
+                            }
+                            controlsTick++
+                        },
+                        modifier = Modifier
+                            .size(64.dp)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            tint = Color.White,
+                            modifier = Modifier.size(38.dp),
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val maxDur = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                            val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
+                            player.seekTo(target)
+                            positionMs = target
+                            controlsTick++
+                        },
+                        modifier = Modifier
+                            .size(52.dp)
+                            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Forward10,
+                            contentDescription = "快进 10 秒",
+                            tint = Color.White,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                }
+
+                // 底部进度条与时间
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f)),
+                            ),
+                        )
+                        .safeDrawingPadding()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    val safeDuration = durationMs.coerceAtLeast(1L)
+                    Slider(
+                        value = shownPosMs.coerceIn(0L, safeDuration).toFloat() / safeDuration.toFloat(),
+                        onValueChange = { fraction ->
+                            isScrubbing = true
+                            scrubPositionMs = (fraction * safeDuration).toLong()
+                        },
+                        onValueChangeFinished = {
+                            val target = scrubPositionMs.coerceIn(0L, safeDuration)
+                            player.seekTo(target)
+                            positionMs = target
+                            isScrubbing = false
+                            controlsTick++
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.3f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = formatDuration(shownPosMs),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        )
+                        Text(
+                            text = formatDuration(durationMs),
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerErrorScreen(message: String, onBack: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .safeDrawingPadding()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.error,
+            )
+            Button(onClick = onBack) {
+                Text("返回控制台")
+            }
+        }
+    }
+}
+
+private data class LocalEavLoad(
+    val eavFile: File? = null,
+    val contentKey: ByteArray? = null,
+    val error: String? = null,
+)
+
+private fun loadLocalEav(path: String): LocalEavLoad {
+    val eavFile = File(path)
+    if (!eavFile.exists()) return LocalEavLoad(error = "缺少文件: $path")
+    val keyFile = File("$path.key")
+    if (!keyFile.exists()) return LocalEavLoad(error = "缺少 key 文件: $path.key")
+    val contentKey = try {
+        keyFile.readText().trim().hexToBytes()
+    } catch (e: Exception) {
+        return LocalEavLoad(error = "key 文件解析失败: ${e.message}")
+    }
+    if (contentKey.size != 32) return LocalEavLoad(error = "key 必须是 32 字节 hex")
+    return LocalEavLoad(eavFile = eavFile, contentKey = contentKey)
+}
+
+private fun formatDuration(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return if (h > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(Locale.US, "%02d:%02d", m, s)
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
