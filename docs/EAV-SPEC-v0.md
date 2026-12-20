@@ -155,6 +155,37 @@ payload 保持原编码访问单元（H.264/H.265 长度分隔 NALU、AAC 原始
 
 `{id}` = 容器内 fileUuid 的 hex（32 字符）。
 
+### 3.0 上传通道（断点续传）
+
+小文件可用 `POST /api/ingest`（multipart，整体进内存）；大文件走会话式上传：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/uploads` | 签发会话。头 `Idempotency-Key: <UUID>`，体 `{filename, size, kind}` → 201 新建 / 200 重放（返回 `uploadId/chunkSize/chunks/receivedBytes/expiresAt`） |
+| GET | `/api/uploads/{id}` | 状态；`receivedBytes` 即续传起点（向下取整到块边界重写半块） |
+| PUT | `/api/uploads/{id}/chunks/{i}` | 原始字节写入第 i 块（服务端定长 4 MiB，末块取余）；按 offset 定位，**同块重写幂等** |
+| POST | `/api/uploads/{id}/complete` | 校验收齐 → 流式加密入库 → 返回 `MediaEntry`；READY 后重复调用幂等 |
+| DELETE | `/api/uploads/{id}` | 取消并清理暂存（已完成的会话 409） |
+
+状态机与约束（沿用 updater-server 上传基建模式，差异见括注）：
+
+```
+UPLOADING ──complete 收齐──▶ VERIFYING ──加密入库──▶ READY ──▶ （暂存 .part 删除）
+    │                          │ 崩溃恢复：加载时回退为 UPLOADING
+    └──超时/失败──▶ FAILED（重发会话）
+```
+
+- **租约**：24h 过期（410 `UPLOAD_EXPIRED`），过期后同幂等键重发即重建新会话；
+- **限流**：令牌桶，签发 10 突发/20 每分，固化 5 突发/30 每分（429 + `Retry-After`）；
+- **上限**：`EAV_MAX_UPLOAD_BYTES`（默认 8 GiB）；blob 类（image/audio 单 chunk 封装）
+  额外受 chunk 表 u32/Int 限制为 2 GiB−16；video 待 M1c（按 GOP 多 chunk 后仅受总大小限制）；
+- **错误格式**：`{"error":{"code","message","retryable"}}`，code 取自
+  `INVALID_REQUEST / NOT_FOUND / STATE_CONFLICT / UPLOAD_EXPIRED / INCOMPLETE /
+   CHUNK_SIZE_MISMATCH / IDEMPOTENCY_CONFLICT / FILE_TOO_LARGE / RATE_LIMITED / NOT_IMPLEMENTED`；
+- **与 updater-server 的差异**：其文件体经预签名 URL 直传 R2（服务端不见字节），本服务必须
+  取明文加密，故改为分块上传本地暂存，`complete` 才是"校验+固化"（updater 的 HEAD+条件复制）；
+  其余（幂等键、状态机、租约、限流、错误分类、过期清理）保持同构。
+
 ### 3.1 播放时序
 
 ```

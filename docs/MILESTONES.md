@@ -68,6 +68,22 @@
 
 ---
 
+## ✅ M1e — 文件上传基建（断点续传）
+
+**目标**：GB 级文件可靠上行，为 M1c 视频入库与 M3 流式打底（参照 updater-server 上传基建）。
+
+- [x] eav-core `EavBlob.encryptStream`：流式加密（O(缓冲) 内存），大小不匹配即拒
+- [x] 会话式上传 API：签发（Idempotency-Key 幂等）/ 状态 / 分块 PUT（offset 幂等）/ complete / 取消
+- [x] 状态机 UPLOADING → VERIFYING → READY|FAILED，24h 租约，崩溃恢复回退 UPLOADING
+- [x] complete = 收齐校验 + 流式加密入库（与 multipart 入口共用 `MediaService.ingestStream`）
+- [x] 令牌桶限流（429 + Retry-After）、错误分类 JSON、过期会话与暂存清理
+- [x] Android `ApiClient.upload`：幂等键按文件指纹派生 → 自动从 receivedBytes 续传 + 进度回调
+- [x] E2E 测试：签发/重放/冲突、分块幂等与续传、提前 complete 409、入库解密比对、取消清理、过期语义
+
+**验收**：`./gradlew :server:test` 全绿（含 UploadFlowTest 全链路解密比对）。
+
+---
+
 ## ⬜ M1c — 视频入库（MP4 remux）★ 当前下一步
 
 **目标**：`encrypt --kind video` 可用，产出真正可播放的 EAV 视频文件。

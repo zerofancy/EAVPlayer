@@ -290,8 +290,30 @@ object EavBlob {
         flags: Int,
         payload: ByteArray,
     ): ByteArray {
-        val cipher = ChunkCipher(contentKey, fileUuid, chunkSalt)
-        val ciphertextSize = payload.size + 16
+        val out = java.io.ByteArrayOutputStream(payload.size + 4096)
+        encryptStream(contentKey, fileUuid, chunkSalt, flags, payload.size.toLong(), payload.inputStream(), out)
+        return out.toByteArray()
+    }
+
+    /**
+     * 流式封装：先写定长头（密文长度由 payloadSize 推出），再边读边加密写出。
+     * 内存占用 O(缓冲区)，可处理 GB 级负载；输入字节数必须与 [payloadSize] 精确一致。
+     */
+    fun encryptStream(
+        contentKey: ByteArray,
+        fileUuid: ByteArray,
+        chunkSalt: Int,
+        flags: Int,
+        payloadSize: Long,
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+    ) {
+        require(payloadSize >= 0) { "payloadSize must be >= 0" }
+        // chunk 表 size 字段为 u32，Kotlin 侧用 Int 存储 → blob 负载上限 2GiB-16（图片/音频远够；
+        // 视频走 M1c 的按 GOP 多 chunk 切分，单块不接近此上限）
+        require(payloadSize <= Int.MAX_VALUE - 16L) { "blob payload too large: $payloadSize" }
+        val cipherEngine = ChunkCipher(contentKey, fileUuid, chunkSalt)
+        val ciphertextSize = (payloadSize + 16).toInt() // AES-GCM tag
         // 头大小与 chunk 表项内容无关（表项定长），两次构建得到相同 headerSize
         val probe = EavWriter.buildHeader(
             EavHeader(flags, fileUuid, chunkSalt, 0, emptyList(), listOf(ChunkEntry(0, ciphertextSize, 0))),
@@ -302,6 +324,29 @@ object EavBlob {
             contentKey,
         )
         check(header.size == probe.size)
-        return header + cipher.seal(0, payload)
+        output.write(header)
+
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(contentKey, "AES"),
+            javax.crypto.spec.GCMParameterSpec(128, cipherEngine.nonce(0)),
+        )
+        cipher.updateAAD(cipherEngine.aad(0))
+
+        val buffer = ByteArray(64 * 1024)
+        var consumed = 0L
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            consumed += n
+            if (consumed > payloadSize) throw EavFormatException("input exceeds declared size $payloadSize")
+            val out = cipher.update(buffer, 0, n)
+            if (out.isNotEmpty()) output.write(out)
+        }
+        if (consumed != payloadSize) {
+            throw EavFormatException("input size $consumed != declared size $payloadSize")
+        }
+        output.write(cipher.doFinal()) // GCM tag 尾随
     }
 }

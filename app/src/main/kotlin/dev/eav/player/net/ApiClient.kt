@@ -10,6 +10,7 @@ import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -30,8 +31,22 @@ data class MediaItem(
     val title: String,
     val kind: String,
     val size: Long,
-    val payloadSize: Int,
+    val payloadSize: Long,
     val createdAt: Long,
+)
+
+@Serializable
+data class UploadIssueRequest(val filename: String, val size: Long, val kind: String)
+
+@Serializable
+data class UploadStatusResponse(
+    val uploadId: String,
+    val state: String,
+    val expectedSize: Long,
+    val chunkSize: Int,
+    val chunks: Int,
+    val receivedBytes: Long,
+    val expiresAt: Long,
 )
 
 @Serializable data class LibraryResponse(val items: List<MediaItem>)
@@ -98,5 +113,64 @@ class ApiClient(baseUrl: String) {
         }
         if (resp.status != HttpStatusCode.OK) error("data failed: HTTP ${resp.status}")
         return resp.body<ByteArray>()
+    }
+
+    /**
+     * 断点续传上传：issue（幂等键按 文件路径|大小|修改时间 派生，重试自动从
+     * receivedBytes 续传）→ 逐块 PUT → complete 加密入库。
+     * @param onProgress 已发送字节 / 总字节
+     */
+    suspend fun upload(
+        token: String,
+        file: java.io.File,
+        kind: String,
+        onProgress: (sent: Long, total: Long) -> Unit = { _, _ -> },
+    ): MediaItem {
+        require(file.exists() && file.length() > 0) { "file missing or empty: $file" }
+        val idempotencyKey = java.util.UUID.nameUUIDFromBytes(
+            "${file.absolutePath}|${file.length()}|${file.lastModified()}".encodeToByteArray(),
+        ).toString()
+
+        // 1. 签发/恢复会话
+        var resp: HttpResponse = http.post("$baseUrl/api/uploads") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header("Idempotency-Key", idempotencyKey)
+            contentType(ContentType.Application.Json)
+            setBody(UploadIssueRequest(file.name, file.length(), kind))
+        }
+        if (resp.status !in listOf(HttpStatusCode.Created, HttpStatusCode.OK)) {
+            error("issue upload failed: HTTP ${resp.status} ${resp.bodyAsText()}")
+        }
+        val session = resp.body<UploadStatusResponse>()
+
+        // 2. 从续传点开始逐块上传（receivedBytes 可能停在半块，向下取整重写该块）
+        val startIndex = (session.receivedBytes / session.chunkSize).toInt()
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            for (index in startIndex until session.chunks) {
+                val offset = index.toLong() * session.chunkSize
+                val length = minOf(session.chunkSize.toLong(), session.expectedSize - offset).toInt()
+                val buffer = ByteArray(length)
+                raf.seek(offset)
+                raf.readFully(buffer)
+                val chunkResp: HttpResponse = http.put("$baseUrl/api/uploads/${session.uploadId}/chunks/$index") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    contentType(ContentType.Application.OctetStream)
+                    setBody(buffer)
+                }
+                if (chunkResp.status != HttpStatusCode.OK) {
+                    error("chunk $index failed: HTTP ${chunkResp.status} ${chunkResp.bodyAsText()}")
+                }
+                onProgress(offset + length, session.expectedSize)
+            }
+        }
+
+        // 3. 固化：服务端校验并流式加密入库
+        resp = http.post("$baseUrl/api/uploads/${session.uploadId}/complete") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        if (resp.status != HttpStatusCode.OK) {
+            error("complete failed: HTTP ${resp.status} ${resp.bodyAsText()}")
+        }
+        return resp.body<MediaItem>()
     }
 }

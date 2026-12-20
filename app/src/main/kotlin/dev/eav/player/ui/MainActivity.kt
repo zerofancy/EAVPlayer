@@ -201,7 +201,7 @@ class MainActivity : Activity() {
 
                 // 3) 解密 chunk 与负载比对
                 val plaintexts = dev.eav.core.format.EavReader.decryptAll(header, contentKey, ciphertext)
-                val payloadSize = plaintexts.sumOf { it.size }
+                val payloadSize = plaintexts.sumOf { it.size.toLong() }
                 log("解密完成: $payloadSize 字节 (服务端记录 ${item.payloadSize})")
                 setStatus(if (payloadSize == item.payloadSize) "✓ 全链路验证通过" else "✗ 大小不匹配")
             } catch (e: Exception) {

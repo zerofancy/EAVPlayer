@@ -10,6 +10,8 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.security.SecureRandom
 import java.util.Base64
@@ -24,7 +26,7 @@ data class MediaEntry(
     val title: String,
     val kind: String,      // image | audio | video
     val size: Long,        // EAV 文件总字节数
-    val payloadSize: Int,  // 加密前负载字节数
+    val payloadSize: Long,  // 加密前负载字节数
     val createdAt: Long,
     /** base64(nonce(12) || AES-256-GCM(masterKey, contentKey)) —— content key 静态加密存储 */
     val wrappedKey: String,
@@ -39,7 +41,7 @@ data class MediaEntry(
  *          ├─ HPKE 封装 → 客户端 X25519 公钥（播放时下发）
  *          └─ 派生 header MAC 密钥（HKDF）
  */
-class MediaService(private val dataDir: File, private val password: String) {
+class MediaService(val dataDir: File, private val password: String) {
 
     private val mediaDir = File(dataDir, "media").apply { mkdirs() }
     private val masterKeyFile = File(dataDir, "master.key")
@@ -100,28 +102,36 @@ class MediaService(private val dataDir: File, private val password: String) {
     // 入库（当前为 blob 模式：图片/音频整负载单 chunk；视频 remux 属于 M1）
     // ------------------------------------------------------------------
 
-    fun ingestBlob(title: String, kind: String, payload: ByteArray): MediaEntry {
+    fun ingestBlob(title: String, kind: String, payload: ByteArray): MediaEntry =
+        ingestStream(title, kind, payload.size.toLong(), payload.inputStream())
+
+    /**
+     * 流式入库：边读边加密写盘，内存 O(缓冲区)，可承受 GB 级负载。
+     * 上传基建（UploadService.complete）与小文件 multipart 入口共用此管线。
+     */
+    fun ingestStream(title: String, kind: String, payloadSize: Long, input: InputStream): MediaEntry {
         if (kind !in SUPPORTED_KINDS) throw BadRequestException("kind must be one of $SUPPORTED_KINDS")
         if (kind == "video") {
-            throw ApiException(HttpStatusCode.NotImplemented, "video ingest (MP4 remux) is planned for milestone M1")
+            throw ApiException(HttpStatusCode.NotImplemented, "video ingest (MP4 remux) is planned for milestone M1c")
         }
-        if (payload.isEmpty()) throw BadRequestException("empty payload")
+        if (payloadSize <= 0) throw BadRequestException("empty payload")
 
         val uuid = randomBytes(16)
         val contentKey = randomBytes(32)
         val chunkSalt = random.nextInt()
-        val fileBytes = EavBlob.encrypt(contentKey, uuid, chunkSalt, EavConstants.FLAG_BLOB, payload)
 
         val id = uuid.toHex()
         val file = File(mediaDir, "$id.eav")
-        file.writeBytes(fileBytes)
+        FileOutputStream(file).use { out ->
+            EavBlob.encryptStream(contentKey, uuid, chunkSalt, EavConstants.FLAG_BLOB, payloadSize, input, out)
+        }
 
         val entry = MediaEntry(
             id = id,
             title = title.ifBlank { "untitled" },
             kind = kind,
-            size = fileBytes.size.toLong(),
-            payloadSize = payload.size,
+            size = file.length(),
+            payloadSize = payloadSize,
             createdAt = System.currentTimeMillis(),
             wrappedKey = wrapKey(contentKey),
         )

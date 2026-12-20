@@ -153,6 +153,34 @@ class EavFormatTest {
     }
 
     @Test
+    fun streamEncryptRejectsSizeMismatch() {
+        val payload = ByteArray(100_000) { random.nextInt(256).toByte() }
+        val salt = random.nextInt()
+        // 声明 100_000 但只给 99_999 → 必须拒绝（防止截断上传绕过校验）
+        assertFailsWith<EavFormatException> {
+            EavBlob.encryptStream(
+                key, uuid, salt, EavConstants.FLAG_BLOB, payload.size.toLong(),
+                payload.copyOfRange(0, payload.size - 1).inputStream(),
+                java.io.ByteArrayOutputStream(),
+            )
+        }
+        // 多给字节同样拒绝
+        assertFailsWith<EavFormatException> {
+            EavBlob.encryptStream(
+                key, uuid, salt, EavConstants.FLAG_BLOB, (payload.size - 1).toLong(),
+                payload.inputStream(),
+                java.io.ByteArrayOutputStream(),
+            )
+        }
+        // 正常流式：与一次性加密结果一致（同 key/uuid/salt 下字节相同）
+        val a = java.io.ByteArrayOutputStream().also {
+            EavBlob.encryptStream(key, uuid, salt, EavConstants.FLAG_BLOB, payload.size.toLong(), payload.inputStream(), it)
+        }.toByteArray()
+        val b = EavBlob.encrypt(key, uuid, salt, EavConstants.FLAG_BLOB, payload)
+        assertContentEquals(b, a)
+    }
+
+    @Test
     fun sampleFramingRoundtrip() {
         val s1 = SampleFraming.write(trackId = 0, keyframe = true, payload = ByteArray(100) { 1 })
         val s2 = SampleFraming.write(trackId = 1, keyframe = false, payload = ByteArray(7) { 2 })
