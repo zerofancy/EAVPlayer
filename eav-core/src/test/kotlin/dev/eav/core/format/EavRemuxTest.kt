@@ -38,8 +38,8 @@ class EavRemuxTest {
         )
         pb.redirectErrorStream(true)
         val proc = pb.start()
-        proc.inputStream.readBytes()
-        check(proc.waitFor() == 0) { "ffmpeg 生成样例失败" }
+        val output = proc.inputStream.readBytes().decodeToString()
+        check(proc.waitFor() == 0) { "ffmpeg 生成样例失败: $output" }
         return out
     }
 

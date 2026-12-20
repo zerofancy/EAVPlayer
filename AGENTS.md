@@ -18,7 +18,7 @@ EAVPlayer 是单用户私有云加密媒体播放器（CS 架构），包含 4 �
    - 页面导航、返回键拦截（`BackHandler`）、播放页屏幕方向与系统栏控制均在单 Activity 内的 Compose 导航与生命周期副作用（`DisposableEffect` / `LaunchedEffect`）中完成。
 
 ## 工程与协作约束
-- **统一工具链**：Gradle wrapper (`./gradlew`) + AGP 8.13.2 + Kotlin 2.2.21 + Compose Compiler Gradle Plugin (`org.jetbrains.kotlin.plugin.compose`) + JVM target 17。
+- **统一工具链**：Gradle wrapper (`./gradlew`，Gradle 9.6.0) + AGP 9.5.3（内置 Kotlin + 新 DSL）+ Kotlin 2.5.0 + Compose Compiler Gradle Plugin (`org.jetbrains.kotlin.plugin.compose`) + Version Catalog (`gradle/libs.versions.toml`) + JVM target 17。依赖与外部插件统一在 `gradle/libs.versions.toml` 中管理，禁止在模块 `build.gradle.kts` 中硬编码版本坐标。
 - **规格与测试同步**：任何涉及 EAV 容器格式、样本分帧、密码学（HPKE / nonce / AAD / MAC）的变更，必须同步更新 `docs/EAV-SPEC-v0.md` 与对应单元测试。
 - **验收基线**：改动提交前运行 `./gradlew :eav-core:test :eav-cli:build :server:test :app:testDebugUnitTest :app:assembleDebug`，确保测试全绿、APK 可正常打包。
 - **服务端部署**：生产部署配置见 `docs/DEPLOY.md`，除非明确要求，不要修改本机 `eavplayer.service` 部署状态。

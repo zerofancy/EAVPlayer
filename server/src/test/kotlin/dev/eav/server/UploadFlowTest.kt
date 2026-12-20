@@ -241,7 +241,7 @@ class UploadFlowTest {
         clock += 25 * 60 * 60 * 1000L // 越过 24h 租约
         val failure = runCatching { uploads.status(record.id) }.exceptionOrNull()
         assertTrue(failure is UploadFailure)
-        assertEquals("UPLOAD_EXPIRED", (failure as UploadFailure).code)
+        assertEquals("UPLOAD_EXPIRED", failure.code)
         // 过期后用同键重新签发 → 新会话（旧会话在签发时被清理重建）
         val (recreated, created) = uploads.issue(record.idempotencyKey, "a.png", "image", 100)
         assertTrue(created)

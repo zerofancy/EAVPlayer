@@ -13,6 +13,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.text.SubtitleParser
 import dev.eav.core.hexToBytes
 import java.io.File
 import kotlin.test.assertContentEquals
@@ -84,7 +85,7 @@ class FormatDiffTest {
 
         // ---- A. Mp4Extractor ----
         val capA = Cap()
-        val extA = Mp4Extractor()
+        val extA = Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED)
         extA.init(capA)
         val fileA = FileDataSource()
         val lenA = fileA.open(DataSpec(FakeUri(mp4.absolutePath)))

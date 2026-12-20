@@ -67,7 +67,11 @@ class VideoUploadTest {
             "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
             "-c:a", "aac", "-ar", "48000", "-ac", "2",
             "-shortest", mp4.absolutePath,
-        ).redirectErrorStream(true).let { p -> val proc = p.start(); proc.inputStream.readBytes(); check(proc.waitFor() == 0) }
+        ).redirectErrorStream(true).let { p ->
+            val proc = p.start()
+            val out = proc.inputStream.readBytes().decodeToString()
+            check(proc.waitFor() == 0) { "ffmpeg failed: $out" }
+        }
 
         val doc = Mp4Parser.parse(mp4)
         val videoKeyframes = doc.video!!.samples.count { it.keyframe }

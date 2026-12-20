@@ -53,7 +53,7 @@ fun Application.apiModule(service: MediaService, maxUploadBytes: Long = UploadSe
             val json = buildJsonObject {
                 putJsonObject("error") {
                     put("code", cause.code)
-                    put("message", cause.message ?: "")
+                    put("message", cause.message)
                     put("retryable", cause.retryable)
                 }
             }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -17,6 +18,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -34,7 +36,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.eav.core.EavConstants
 import dev.eav.core.format.EavReader
@@ -57,7 +58,7 @@ fun ConsoleScreen(
     val keyManager = remember(context) { DeviceKeyManager(context.applicationContext) }
 
     var serverUrl by rememberSaveable { mutableStateOf("https://eavplayer.ntutn.top/") }
-    var password by rememberSaveable { mutableStateOf("changeme") }
+    val passwordState = rememberTextFieldState("changeme")
     var localPath by rememberSaveable { mutableStateOf("/data/data/dev.eav.player/files/eav-sample.eav") }
     var status by rememberSaveable { mutableStateOf("就绪") }
     var token by remember { mutableStateOf<String?>(null) }
@@ -102,13 +103,9 @@ fun ConsoleScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
+            OutlinedSecureTextField(
+                state = passwordState,
                 label = { Text("口令") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -118,7 +115,7 @@ fun ConsoleScreen(
                     scope.launch {
                         try {
                             status = "登录中…"
-                            val t = ensureApi().login(password)
+                            val t = ensureApi().login(passwordState.text.toString())
                             token = t
                             appendLog("登录成功，token = ${t.take(16)}…")
                             status = "已登录"

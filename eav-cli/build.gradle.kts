@@ -1,7 +1,7 @@
 plugins {
-    kotlin("jvm")
+    alias(libs.plugins.kotlin.jvm)
     application
-    kotlin("plugin.serialization")
+    alias(libs.plugins.kotlin.serialization)
 }
 
 group = "dev.eav"
@@ -9,9 +9,9 @@ version = "0.1.0"
 
 dependencies {
     implementation(project(":eav-core"))
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+    implementation(libs.kotlinx.serialization.json)
 
-    testImplementation(kotlin("test-junit"))
+    testImplementation(libs.kotlin.test.junit)
 }
 
 application {

@@ -108,9 +108,8 @@ fun Application.apiRouting(service: MediaService) = routing {
                     is PartData.FileItem -> payload = part.provider().toByteArray()
                     is PartData.BinaryItem -> payload = part.provider().readByteArray()
                     is PartData.BinaryChannelItem -> payload = part.provider().toByteArray()
-                    else -> Unit
                 }
-                part.dispose()
+                part.release()
             }
             val bytes = payload ?: throw BadRequestException("missing file part")
             call.respond(HttpStatusCode.Created, service.ingestBlob(title, kind, bytes))

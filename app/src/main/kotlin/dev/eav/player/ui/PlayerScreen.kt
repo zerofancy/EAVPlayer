@@ -35,11 +35,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -89,6 +91,7 @@ import kotlinx.coroutines.delay
  * - 全部播放控制（返回、播放/暂停、快进/快退 10s、拖动进度条、时间显示）均由 Compose 实现
  */
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerScreen(
     path: String,
@@ -380,10 +383,17 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
                     val safeDuration = durationMs.coerceAtLeast(1L)
+                    val sliderState = remember { SliderState() }
+                    LaunchedEffect(shownPosMs, safeDuration, isScrubbing) {
+                        if (!isScrubbing) {
+                            sliderState.value = shownPosMs.coerceIn(0L, safeDuration).toFloat() / safeDuration.toFloat()
+                        }
+                    }
                     Slider(
-                        value = shownPosMs.coerceIn(0L, safeDuration).toFloat() / safeDuration.toFloat(),
+                        state = sliderState,
                         onValueChange = { fraction ->
                             isScrubbing = true
+                            sliderState.value = fraction
                             scrubPositionMs = (fraction * safeDuration).toLong()
                         },
                         onValueChangeFinished = {
