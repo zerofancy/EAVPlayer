@@ -5,7 +5,7 @@
 - **服务端**：Kotlin + Ktor 3（认证、媒体库、HPKE 密钥分发、Range 密文流）
 - **客户端**：Android（Media3 播放内核 + 自定义 EavExtractor，设备密钥管理）
 - **密码学**：AES-256-GCM（内容）× HPKE / X25519（密钥分发），RFC 9180 官方向量验证
-- **协议/格式**：见 [docs/EAV-SPEC-v0.md](docs/EAV-SPEC-v0.md)
+- **协议/格式**：见 [docs/EAV-SPEC-v0.md](docs/EAV-SPEC-v0.md)；**部署**：见 [docs/DEPLOY.md](docs/DEPLOY.md)
 
 ## 模块
 
@@ -22,15 +22,18 @@
 # 单元测试（含 RFC 9180 官方 HPKE 测试向量）
 ./gradlew :eav-core:test
 
-# 服务端（默认端口 8080，口令 changeme，数据在 ./data）
+# 服务端·本地开发（默认端口 8080，口令 changeme，数据在 ./data）
 EAV_PASSWORD=changeme ./gradlew :server:run
+
+# 服务端·生产部署（本机 systemd，端口 39571）见 docs/DEPLOY.md
+./gradlew :server:shadowJar   # 产物 eavplayer-all.jar
 
 # CLI 示例：生成密钥对、加密一张图片、检视
 ./gradlew :eav-cli:run --args="keygen --out pair.json"
 ./gradlew :eav-cli:run --args="encrypt --in photo.jpg --out photo.eav --kind image"
 ./gradlew :eav-cli:run --args="inspect photo.eav"
 
-# Android（模拟器访问宿主机用 http://10.0.2.2:8080）
+# Android（默认地址已指向部署实例 http://10.0.2.2:39571）
 ./gradlew :app:assembleDebug
 ```
 

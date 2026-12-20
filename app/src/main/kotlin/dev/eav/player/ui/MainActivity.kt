@@ -41,7 +41,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         keyManager = DeviceKeyManager(this)
         buildUi()
-        log("就绪。模拟器访问宿主机请用 http://10.0.2.2:8080")
+        log("就绪。模拟器访问宿主机请用 http://10.0.2.2:39571，真机用 http://<局域网IP>:39571")
     }
 
     override fun onDestroy() {
@@ -62,7 +62,7 @@ class MainActivity : Activity() {
 
         serverInput = EditText(this).apply {
             hint = "服务器地址"
-            setText("http://10.0.2.2:8080")
+            setText("http://10.0.2.2:39571")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         passwordInput = EditText(this).apply {

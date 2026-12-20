@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!--
-        自用开发阶段允许明文 HTTP 访问局域网服务器（http://10.0.2.2:8080 模拟器 / 局域网 IP）。
+        自用开发阶段允许明文 HTTP 访问局域网服务器（http://10.0.2.2:39571 模拟器 / 局域网 IP:39571）。
         上线前应改为 HTTPS 并移除 usesCleartextTraffic。
     -->
     <application

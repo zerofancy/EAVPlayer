@@ -2,6 +2,7 @@ plugins {
     kotlin("jvm")
     application
     kotlin("plugin.serialization")
+    id("com.gradleup.shadow")
 }
 
 group = "dev.eav"
@@ -22,6 +23,7 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("ch.qos.logback:logback-classic:1.5.18")
 
     testImplementation("io.ktor:ktor-server-test-host-jvm:$ktorVersion")
     testImplementation(kotlin("test-junit"))
@@ -29,6 +31,16 @@ dependencies {
 
 application {
     mainClass.set("dev.eav.server.ApplicationKt")
+}
+
+// 生产部署产物：单个 fat jar（与部署目录内其他项目同惯例：<name>-all.jar）
+tasks.shadowJar {
+    archiveFileName.set("eavplayer-all.jar")
+    manifest {
+        attributes["Main-Class"] = "dev.eav.server.ApplicationKt"
+    }
+    mergeServiceFiles()
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
 }
 
 tasks.test {
