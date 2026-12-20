@@ -33,9 +33,17 @@ EAV_PASSWORD=changeme ./gradlew :server:run
 ./gradlew :eav-cli:run --args="encrypt --in photo.jpg --out photo.eav --kind image"
 ./gradlew :eav-cli:run --args="inspect photo.eav"
 
-# Android（默认地址已指向部署实例 http://10.0.2.2:39571）
+# Android（默认地址已指向公网映射 https://eavplayer.ntutn.top/）
 ./gradlew :app:assembleDebug
 ```
+
+### 访问地址
+
+| 场景 | 地址 |
+|---|---|
+| **公网（安卓端开发用这个）** | `https://eavplayer.ntutn.top/` |
+| 局域网 | `http://192.168.5.42:39571` |
+| 本机模拟器 | `http://10.0.2.2:39571` |
 
 Android 端主界面是一个开发控制台：登录 → 生成/注册设备公钥 → 刷新媒体库 →
 拉取第一条并完成「HPKE 解封 → 头 MAC 校验 → chunk 解密 → 与服务端记录比对」全链路验证。

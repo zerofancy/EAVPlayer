@@ -21,6 +21,7 @@
 | 配置文件 | `~/.config/eavplayer/env`（600：端口/数据目录/登录口令） |
 | 服务单元 | `eavplayer.service`（systemd user） |
 | 日志 | `journalctl --user -u eavplayer -f` |
+| 公网映射 | `https://eavplayer.ntutn.top/`（本机隧道，供安卓端开发访问） |
 
 > ⚠️ `data/master.key` 是服务端主密钥，丢失则库里所有 content key 无法解封；
 > `library.json` 记录每个文件的 wrappedKey。两者必须一起备份，且备份同样要保密。
@@ -100,7 +101,10 @@ curl -s -X POST http://127.0.0.1:39571/api/auth/login \
 journalctl --user -u eavplayer -n 50 --no-pager
 ```
 
-客户端访问地址：局域网 `http://<本机IP>:39571`；本机模拟器 `http://10.0.2.2:39571`。
+客户端访问地址：
+- **公网（推荐，安卓真机/开发用）**：`https://eavplayer.ntutn.top/`（本机端口映射隧道，隧道进程需保持运行）
+- 局域网：`http://192.168.5.42:39571`
+- 本机模拟器：`http://10.0.2.2:39571`
 
 ## 5. 升级与回滚
 
