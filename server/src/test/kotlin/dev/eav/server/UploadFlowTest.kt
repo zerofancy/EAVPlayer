@@ -116,14 +116,19 @@ class UploadFlowTest {
         assertEquals(HttpStatusCode.Conflict, resp.status)
         assertEquals("IDEMPOTENCY_CONFLICT", resp.errorCode())
 
-        // kind=video → 501（M1c 前）
+        // kind=video 现已支持（M1c）：签发成功；该会话不完成，不影响后续媒体库计数
         resp = client.post("/api/uploads") {
             header(HttpHeaders.Authorization, auth)
             header("Idempotency-Key", UUID.randomUUID().toString())
             setBody(TextContent("""{"filename":"v.mp4","size":1000,"kind":"video"}""", ContentType.Application.Json))
         }
-        assertEquals(HttpStatusCode.NotImplemented, resp.status)
-        assertEquals("NOT_IMPLEMENTED", resp.errorCode())
+        assertEquals(HttpStatusCode.Created, resp.status)
+        // 取消该 video 会话（覆盖 video 会话 abort 路径，也清理暂存）
+        val videoUploadId = field(resp.bodyAsText(), "uploadId")
+        assertEquals(
+            HttpStatusCode.NoContent,
+            client.delete("/api/uploads/$videoUploadId") { header(HttpHeaders.Authorization, auth) }.status,
+        )
 
         // ---- 2. 分块：先传第 0 块 ----
         suspend fun putChunk(index: Int, bytes: ByteArray): HttpResponse = client.put("/api/uploads/$uploadId/chunks/$index") {

@@ -5,6 +5,7 @@ import dev.eav.core.crypto.ChunkCipher
 import dev.eav.core.crypto.Hpke
 import dev.eav.core.format.EavBlob
 import dev.eav.core.format.EavReader
+import dev.eav.core.format.EavRemux
 import dev.eav.core.toHex
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -39,8 +40,9 @@ EAV CLI
   keygen  [--out pair.json]
       生成 X25519 密钥对（模拟 Android 客户端的设备密钥）
 
-  encrypt --in <file> --out <file.eav> [--kind image|audio]
-      把整体负载（图片/音频原始字节）封装为单 chunk 的 EAV 文件
+  encrypt --in <file> --out <file.eav> [--kind image|audio|video]
+      image|audio：整体负载封装为单 chunk 的 EAV 文件
+      video：MP4 remux（按 GOP 切 chunk、提取 csd，不重编码）
       同时写出 <file.eav.key>（content key 十六进制，供 inspect 验证）
 
   inspect <file.eav> [--keyfile <file.eav.key>]
@@ -75,18 +77,31 @@ private fun encrypt(args: List<String>) {
     val input = File(flagValue(args, "--in"))
     val output = File(flagValue(args, "--out"))
     val kind = flagValue(args, "--kind", "image")
-    require(kind in setOf("image", "audio")) { "--kind must be image|audio (video remux 于 M1 实现)" }
+    require(kind in setOf("image", "audio", "video")) { "--kind must be image|audio|video" }
 
-    val payload = input.readBytes()
     val contentKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
     val uuid = ByteArray(16).also { SecureRandom().nextBytes(it) }
     val salt = SecureRandom().nextInt()
 
-    val fileBytes = EavBlob.encrypt(contentKey, uuid, salt, EavConstants.FLAG_BLOB, payload)
-    output.writeBytes(fileBytes)
+    when (kind) {
+        "video" -> {
+            // M1c：MP4 remux —— 不重编码，按 GOP 切 chunk 逐块加密
+            val stats = java.io.FileOutputStream(output).use { out ->
+                EavRemux.mux(input, contentKey, uuid, salt, out)
+            }
+            println("wrote ${output.path} (${stats.outputBytes} bytes from ${input.length()})")
+            println("tracks=${stats.tracks} chunks=${stats.chunks} " +
+                "videoSamples=${stats.videoSamples} audioSamples=${stats.audioSamples} " +
+                "keyframeChunks=${stats.keyframeChunks} durationUs=${stats.durationUs}")
+        }
+        else -> {
+            val payload = input.readBytes()
+            val fileBytes = EavBlob.encrypt(contentKey, uuid, salt, EavConstants.FLAG_BLOB, payload)
+            output.writeBytes(fileBytes)
+            println("wrote ${output.path} (${fileBytes.size} bytes, ${payload.size} -> +16 tag)")
+        }
+    }
     File(output.path + ".key").writeText(contentKey.toHex())
-
-    println("wrote ${output.path} (${fileBytes.size} bytes, ${payload.size} -> +16 tag)")
     println("content key -> ${output.path}.key")
     println("fileUuid    = ${uuid.toHex()}")
 }

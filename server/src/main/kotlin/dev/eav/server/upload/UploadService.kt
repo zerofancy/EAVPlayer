@@ -43,15 +43,10 @@ class UploadService(
         if (size > maxUploadBytes) {
             throw UploadFailure(413, "FILE_TOO_LARGE", "文件超过上传大小限制 $maxUploadBytes 字节")
         }
-        if (kind !in SUPPORTED_KINDS) {
-            if (kind == "video") {
-                throw UploadFailure(501, "NOT_IMPLEMENTED", "视频上传待 M1c（MP4 remux）实现")
-            }
-            uploadInvalid("kind 必须是 image 或 audio")
-        }
-        // blob 单 chunk 封装，受 chunk 表 u32/Int 限制；视频（M1c）按 GOP 多 chunk 不受此限
-        if (size > BLOB_MAX_BYTES) {
-            throw UploadFailure(413, "FILE_TOO_LARGE", "blob 类文件上限 ${BLOB_MAX_BYTES} 字节（视频待 M1c）")
+        if (kind !in SUPPORTED_KINDS) uploadInvalid("kind 必须是 image、audio 或 video")
+        // blob 单 chunk 封装受 chunk 表 u32/Int 限制；视频按 GOP 多 chunk 只受总大小限制
+        if (kind != "video" && size > BLOB_MAX_BYTES) {
+            throw UploadFailure(413, "FILE_TOO_LARGE", "blob 类文件上限 ${BLOB_MAX_BYTES} 字节")
         }
 
         synchronized(stateLock) {
@@ -140,8 +135,12 @@ class UploadService(
         }
 
         return try {
-            val entry = repo.stagingFile(record.id).inputStream().use { input ->
-                media.ingestStream(record.filename, record.kind, record.expectedSize, input)
+            val staging = repo.stagingFile(record.id)
+            val entry = when (record.kind) {
+                "video" -> media.ingestVideoFile(record.filename, record.expectedSize, staging)
+                else -> staging.inputStream().use { input ->
+                    media.ingestStream(record.filename, record.kind, record.expectedSize, input)
+                }
             }
             synchronized(stateLock) {
                 repo.save(record.copy(status = "READY", mediaId = entry.id, lastError = null))
@@ -196,7 +195,7 @@ class UploadService(
     }
 
     companion object {
-        private val SUPPORTED_KINDS = setOf("image", "audio")
+        private val SUPPORTED_KINDS = setOf("image", "audio", "video")
         const val BLOB_MAX_BYTES = Int.MAX_VALUE - 16L
         const val DEFAULT_MAX_UPLOAD_BYTES = 8L * 1024 * 1024 * 1024 // 8 GiB
     }

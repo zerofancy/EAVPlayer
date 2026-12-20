@@ -84,17 +84,26 @@
 
 ---
 
-## ⬜ M1c — 视频入库（MP4 remux）★ 当前下一步
+## ✅ M1c — 视频入库（MP4 remux）
+
+> **验收记录（2026-12-20）**：真实文件 629,120,400B（H.264 720p23.976 + AAC，44min16s）remux 用时 ~6s：
+> videoSamples=63690 / audioSamples=124519 与 ffprobe `nb_frames` **精确一致**，
+> durationUs=2656405333 与 ffprobe 时长**精确一致**，chunks=1327 = stss 同步点数，
+> keyframeChunks=1326（块 1..n 均以 IDR 起始），头部 HMAC 校验通过，
+> 输出大小 = 样本字节 + 分帧(6B×188209) + GCM tag(16×1327) + 头(26727) **逐字节核算吻合**。
+> 自动化：`EavRemuxTest`（ffmpeg 样例逐样本字节比对）+ `VideoUploadTest`（服务端视频上传全链路）。
+
+原始规划：
 
 **目标**：`encrypt --kind video` 可用，产出真正可播放的 EAV 视频文件。
 
-- [ ] 最小 MP4 解封装：box 遍历（moov/trak/stbl），读 `stsd/stts/stsc/stsz/stco|co64/stss/ctts`
-- [ ] 提取 csd：avcC/hvcC → Annex-B（起始码分隔）；esds → AudioSpecificConfig
-- [ ] 双轨样本合并：按文件偏移序（交错序）合并各轨样本
-- [ ] 按视频关键帧（stss）切 chunk：块首样本 = IDR，块内按存储序分帧
-- [ ] 写 EAV：track 记录（timescale/duration/csd）、chunk 表（offset/size/startUs）
-- [ ] CLI `encrypt --kind video --in x.mp4 --out x.eav`；服务端 `POST /api/ingest` 放开 video
-- [ ] 测试：ffmpeg 生成带 B 帧/双轨/多 GOP 的样例，roundtrip 验证样本数、时长、关键帧位置与 ffprobe 一致
+- [x] 最小 MP4 解封装：box 遍历（moov/trak/stbl），读 `stsd/stts/stsc/stsz/stco|co64/stss/ctts`
+- [x] 提取 csd：avcC/hvcC → Annex-B（起始码分隔）；esds → AudioSpecificConfig
+- [x] 双轨样本合并：按文件偏移序（交错序）合并各轨样本
+- [x] 按视频关键帧（stss）切 chunk：块首样本 = IDR，块内按存储序分帧
+- [x] 写 EAV：track 记录（timescale/duration/csd）、chunk 表（offset/size/startUs）
+- [x] CLI `encrypt --kind video --in x.mp4 --out x.eav`；服务端 `POST /api/ingest` 放开 video
+- [x] 测试：ffmpeg 生成带 B 帧/双轨/多 GOP 的样例，roundtrip 验证样本数、时长、关键帧位置与 ffprobe 一致
 
 **验收**：CLI 产出的 `.eav` 用 `inspect` 能列出正确 chunk 数与样本分帧统计，数据与 ffprobe 对账一致。
 （真正"看见画面"要到 M2，但 M1c 结束时数据层必须完全正确。）
@@ -175,4 +184,4 @@ M0 ─▶ M1a ─▶ M1b ─▶ M1d
                       M5（可选增强）
 ```
 
-**当前卡点**：M1c。它是 M2 的前置——没有正确的样本数据，播放器无从验证。
+**当前卡点**：M2（本地文件播放）。数据层已完全正确（M1c 已验收），下一步让画面在 Android 上动起来。

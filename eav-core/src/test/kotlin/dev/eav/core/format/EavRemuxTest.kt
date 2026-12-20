@@ -1,0 +1,147 @@
+package dev.eav.core.format
+
+import dev.eav.core.mp4.Mp4Document
+import dev.eav.core.mp4.Mp4Parser
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.security.SecureRandom
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.test.Test
+import org.junit.Assume.assumeTrue
+
+/**
+ * M1c remux 测试：用 ffmpeg 现场生成双轨样例（GOP=12 强制多 chunk），
+ * remux 后回读 EAV，与 MP4 解析结果逐样本比对（数量、载荷字节、关键帧位置、时长）。
+ * 依赖本机 ffmpeg，缺失时整组跳过（assume）。
+ */
+class EavRemuxTest {
+
+    private val random = SecureRandom()
+
+    private fun ffmpegAvailable(): Boolean = try {
+        ProcessBuilder("ffmpeg", "-version").redirectErrorStream(true).start().waitFor() == 0
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun generateSample(dir: File): File {
+        val out = File(dir, "sample.mp4")
+        val pb = ProcessBuilder(
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x240:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2",
+            "-shortest", out.absolutePath,
+        )
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        proc.inputStream.readBytes()
+        check(proc.waitFor() == 0) { "ffmpeg 生成样例失败" }
+        return out
+    }
+
+    @Test
+    fun remuxRoundtripMatchesMp4Samples() {
+        assumeTrue("ffmpeg 不可用，跳过", ffmpegAvailable())
+        val dir = kotlin.io.path.createTempDirectory("eav-remux").toFile()
+        try {
+            val mp4 = generateSample(dir)
+            val doc = Mp4Parser.parse(mp4)
+            assertEquals(2, doc.tracks.size)
+            val video = doc.video ?: error("缺少视频轨")
+            val audio = doc.audio ?: error("缺少音频轨")
+
+            // ---- ffmpeg 样例的已知参数 ----
+            assertEquals(144, video.samples.size)            // 6s × 24fps
+            assertEquals(320, video.width)
+            assertEquals(240, video.height)
+            assertTrue(audio.samples.size in 270..295)       // 6s AAC@48k/1024 ≈ 281±
+            assertEquals(48000, audio.sampleRate)
+            assertEquals(2, audio.channels)
+            assertTrue(video.csd.size > 4 && video.csd[0].toInt() == 0 && video.csd[1].toInt() == 0) // Annex-B 起始码
+            val videoKeyframes = video.samples.count { it.keyframe }
+            assertTrue(videoKeyframes in 10..14, "GOP12/6s 应约 12 个关键帧，实际 $videoKeyframes")
+
+            // ---- remux ----
+            val contentKey = ByteArray(32).also { random.nextBytes(it) }
+            val uuid = ByteArray(16).also { random.nextBytes(it) }
+            val salt = random.nextInt()
+            val eavBytes = ByteArrayOutputStream().also { out ->
+                EavRemux.mux(mp4, contentKey, uuid, salt, out)
+            }.toByteArray()
+
+            // ---- 回读 EAV ----
+            val header = EavReader.parseAndVerify(eavBytes, contentKey)
+            assertEquals(2, header.tracks.size)
+            val hVideo = header.tracks.first { it.trackId == 0 }
+            val hAudio = header.tracks.first { it.trackId == 1 }
+            assertEquals(Codec.H264, hVideo.codec)
+            assertEquals(320, hVideo.width)
+            assertEquals(240, hVideo.height)
+            assertContentEqualsCompat(video.csd, hVideo.csd)
+            assertEquals(Codec.AAC, hAudio.codec)
+            assertEquals(48000, hAudio.sampleRate)
+            assertEquals(2, hAudio.channels)
+
+            // chunk 数 = 关键帧分组（首个关键帧不开新块）
+            assertEquals(videoKeyframes, header.chunks.size)
+            assertTrue(header.totalDurationUs in 5_900_000..6_100_000,
+                "时长应约 6s，实际 ${header.totalDurationUs}us")
+
+            // ---- 逐样本比对：解密后按轨还原，与 MP4 原样本字节一致 ----
+            val decrypted = EavReader.decryptAll(header, contentKey, eavBytes)
+            val perTrack = HashMap<Int, MutableList<Pair<Boolean, ByteArray>>>()
+            for ((index, chunk) in decrypted.withIndex()) {
+                val reader = SampleFraming.Reader(chunk)
+                var first = true
+                while (reader.hasNext()) {
+                    val sample = reader.next()
+                    // 分块 1..n 必须以视频关键帧样本起始
+                    if (index > 0 && first) {
+                        assertEquals(Mp4Document.VIDEO_TRACK, sample.trackId)
+                        assertTrue(sample.keyframe, "chunk $index 首样本必须是视频关键帧")
+                    }
+                    first = false
+                    perTrack.getOrPut(sample.trackId) { ArrayList() }.add(sample.keyframe to sample.payload)
+                }
+            }
+
+            val outVideo = perTrack[Mp4Document.VIDEO_TRACK] ?: error("无视频样本")
+            val outAudio = perTrack[Mp4Document.AUDIO_TRACK] ?: error("无音频样本")
+            assertEquals(video.samples.size, outVideo.size)
+            assertEquals(audio.samples.size, outAudio.size)
+            // 载荷字节逐样本一致（存储序 = 每轨 stbl 序）
+            video.samples.forEachIndexed { i, orig ->
+                assertTrue(orig.keyframe == outVideo[i].first, "视频样本 $i 关键帧标志不一致")
+                assertContentEqualsCompat(
+                    readSample(mp4, orig.offset, orig.size),
+                    outVideo[i].second,
+                )
+            }
+            audio.samples.forEachIndexed { i, orig ->
+                assertContentEqualsCompat(
+                    readSample(mp4, orig.offset, orig.size),
+                    outAudio[i].second,
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun readSample(file: File, offset: Long, size: Int): ByteArray {
+        val out = ByteArray(size)
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            raf.readFully(out)
+        }
+        return out
+    }
+
+    private fun assertContentEqualsCompat(expected: ByteArray, actual: ByteArray) {
+        kotlin.test.assertContentEquals(expected, actual)
+    }
+}

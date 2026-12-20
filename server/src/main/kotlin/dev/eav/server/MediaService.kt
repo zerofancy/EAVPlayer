@@ -4,6 +4,7 @@ import dev.eav.core.EavConstants
 import dev.eav.core.crypto.Hpke
 import dev.eav.core.format.EavBlob
 import dev.eav.core.format.EavReader
+import dev.eav.core.format.EavRemux
 import dev.eav.core.hexToBytes
 import dev.eav.core.toHex
 import io.ktor.http.HttpStatusCode
@@ -112,7 +113,7 @@ class MediaService(val dataDir: File, private val password: String) {
     fun ingestStream(title: String, kind: String, payloadSize: Long, input: InputStream): MediaEntry {
         if (kind !in SUPPORTED_KINDS) throw BadRequestException("kind must be one of $SUPPORTED_KINDS")
         if (kind == "video") {
-            throw ApiException(HttpStatusCode.NotImplemented, "video ingest (MP4 remux) is planned for milestone M1c")
+            throw ApiException(HttpStatusCode.BadRequest, "视频请走 /api/uploads 会话上传（大文件断点续传）或 eav-cli")
         }
         if (payloadSize <= 0) throw BadRequestException("empty payload")
 
@@ -132,6 +133,36 @@ class MediaService(val dataDir: File, private val password: String) {
             kind = kind,
             size = file.length(),
             payloadSize = payloadSize,
+            createdAt = System.currentTimeMillis(),
+            wrappedKey = wrapKey(contentKey),
+        )
+        entries[id] = entry
+        saveLibrary()
+        return entry
+    }
+
+    /**
+     * 视频入库（M1c）：MP4 remux —— 按 GOP 切 chunk、提取 csd、逐块加密，不重编码。
+     * 输入须为可 seek 的文件（上传暂存 .part / CLI 输入路径）。
+     */
+    fun ingestVideoFile(title: String, originalSize: Long, mp4: File): MediaEntry {
+        if (!mp4.exists()) throw BadRequestException("mp4 not found: $mp4")
+        val uuid = randomBytes(16)
+        val contentKey = randomBytes(32)
+        val chunkSalt = random.nextInt()
+
+        val id = uuid.toHex()
+        val file = File(mediaDir, "$id.eav")
+        FileOutputStream(file).use { out ->
+            EavRemux.mux(mp4, contentKey, uuid, chunkSalt, out)
+        }
+
+        val entry = MediaEntry(
+            id = id,
+            title = title.ifBlank { "untitled" },
+            kind = "video",
+            size = file.length(),
+            payloadSize = originalSize,
             createdAt = System.currentTimeMillis(),
             wrappedKey = wrapKey(contentKey),
         )
