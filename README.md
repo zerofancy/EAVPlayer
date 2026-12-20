@@ -1,0 +1,60 @@
+# EAVPlayer — 私有云加密媒体播放器（CS 架构学习项目）
+
+单用户私有云媒体方案：**视频 / 音频 / 图片** 的私有加密容器（EAV）+ 流式播放 + 本地缓存回放。
+
+- **服务端**：Kotlin + Ktor 3（认证、媒体库、HPKE 密钥分发、Range 密文流）
+- **客户端**：Android（Media3 播放内核 + 自定义 EavExtractor，设备密钥管理）
+- **密码学**：AES-256-GCM（内容）× HPKE / X25519（密钥分发），RFC 9180 官方向量验证
+- **协议/格式**：见 [docs/EAV-SPEC-v0.md](docs/EAV-SPEC-v0.md)
+
+## 模块
+
+| 模块 | 说明 |
+|---|---|
+| `eav-core` | 核心库（JVM/Android 共用）：HPKE、chunk 加解密、EAV 容器读写、样本分帧 |
+| `eav-cli` | 离线工具：`keygen` / `encrypt`（图片音频）/ `inspect` |
+| `server` | Ktor 服务端：登录、公钥注册、入库、header/key/data(Range) |
+| `app` | Android 客户端：设备密钥（Keystore 信封）、API 客户端、播放器占位 |
+
+## 快速开始
+
+```bash
+# 单元测试（含 RFC 9180 官方 HPKE 测试向量）
+./gradlew :eav-core:test
+
+# 服务端（默认端口 8080，口令 changeme，数据在 ./data）
+EAV_PASSWORD=changeme ./gradlew :server:run
+
+# CLI 示例：生成密钥对、加密一张图片、检视
+./gradlew :eav-cli:run --args="keygen --out pair.json"
+./gradlew :eav-cli:run --args="encrypt --in photo.jpg --out photo.eav --kind image"
+./gradlew :eav-cli:run --args="inspect photo.eav"
+
+# Android（模拟器访问宿主机用 http://10.0.2.2:8080）
+./gradlew :app:assembleDebug
+```
+
+Android 端主界面是一个开发控制台：登录 → 生成/注册设备公钥 → 刷新媒体库 →
+拉取第一条并完成「HPKE 解封 → 头 MAC 校验 → chunk 解密 → 与服务端记录比对」全链路验证。
+
+## 里程碑
+
+详细规划（含各里程碑验收标准与依赖关系）见 **[docs/MILESTONES.md](docs/MILESTONES.md)**；当前进度速览：
+
+- [x] **M0** 规格 `EAV-SPEC-v0` + 项目骨架
+- [x] **M1a** eav-core：HPKE(X25519) + RFC 向量测试；chunk GCM；容器读写；blob 加密；CLI（keygen/encrypt/inspect）
+- [x] **M1b** 服务端：认证 / 公钥注册 / 入库(blob) / header / key / data(Range) + E2E 冒烟测试
+- [x] **M1d** Android 骨架：设备密钥管理（Keystore 信封）/ API 客户端 / 全链路验证控制台（播放器为占位）
+- [ ] **M1c** 视频入库：MP4 remux（解析 moov/sample table，按 GOP 切 chunk，提取 csd）→ CLI `encrypt --kind video`
+- [ ] **M2** Android 播放：DecryptingDataSource + EavExtractor 接入 Media3（本地文件先跑通）
+- [ ] **M3** 流式播放：HttpChunkSource(Range) + 边下边写缓存 + 拖动进度条
+- [ ] **M4** 缓存回放 / 离线模式；Keystore X25519（TEE）；正式媒体库 UI
+- [ ] **M5** 图片/音频完整浏览体验；（可选）自研 MediaCodec 播放内核、防截屏水印
+
+## 设计要点（详见规格文档）
+
+1. **chunk 按关键帧切**：每块独立解码，拖动 = 二分 chunk 表 + HTTP Range；
+2. **流式与缓存统一**：DecryptingDataSource 把密文呈现成"逻辑明文文件"，上层无感知；
+3. **AAD 绑定**：chunk 密文绑定 `fileUuid + chunkIndex`，防跨文件替换与重排；
+4. **密钥三层**：master key（服务端静态）→ content key（每文件）→ 设备公钥 HPKE 封装下发；
+5. **公钥注册绑定登录态**：防止"带自己的公钥来骗 key"的替换攻击。

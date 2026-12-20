@@ -1,0 +1,215 @@
+# EAV-SPEC-v0 — 私有加密媒体容器与密钥分发协议
+
+状态：**v0 草案**（对应里程碑 M0/M1） · 项目：EAVPlayer
+参考实现：`eav-core`（JVM/Android 共用）、`server`（Ktor）、`app`（Android）
+
+---
+
+## 0. 设计目标与威胁模型
+
+EAV（Encrypted A/V）是一个单用户私有云媒体方案，覆盖视频、音频、图片三类内容，支持：
+
+1. **流式播放**：边下边解边播，按 chunk 粒度做 HTTP Range 拖动；
+2. **缓存回放**：密文落地本地缓存文件，离线可播；
+3. **混合加密**：对称加密保护内容，非对称（HPKE/X25519）保护对称密钥的分发。
+
+威胁模型（自用场景，L1~L2）：
+
+| 防护 | 手段 |
+|---|---|
+| 文件被拷走 / 中途截获 | AES-256-GCM 全程加密，无 key 不可读 |
+| 密钥被网络嗅探 | HPKE 封装下发，只有设备私钥能解 |
+| 密文被篡改 / 移花接木 | GCM 认证标签 + AAD 绑定 fileUuid/chunkIndex + 头部 HMAC |
+| 服务端数据库泄露（静态） | content key 用服务端 master key 再包一层 |
+| 私钥被应用沙箱导出 | Android Keystore AES 密钥信封加密落盘（M4：TEE 内 X25519） |
+
+**不防护**（已知边界）：已解锁设备上的录屏、root 后的内存 dump、反编译客户端获取解密逻辑。
+密钥一旦进入客户端参与播放，逻辑上无法对抗拿到运行时内存的攻击者；本方案的目标是把成本提高到"值得逆向"以上。
+
+---
+
+## 1. 密钥体系
+
+```
+客户端设备密钥对（X25519）
+  skR：Android Keystore AES 密钥信封加密后存于应用私有目录（M4: TEE 内生成，永不落软件内存）
+  pkR：注册到服务端（绑定登录态，防公钥替换攻击）
+        │
+        ▼  播放时：HPKE Base 模式封装下发
+content key Kc（每文件 32B 随机）
+  ├─ AES-256-GCM 加密所有 chunk
+  ├─ HKDF 派生头部 MAC 密钥 Kh
+  └─ 静态存储：AES-256-GCM(masterKey, Kc)，master.key 在服务端 data 目录
+```
+
+### 1.1 HPKE 套件（RFC 9180，Base 模式）
+
+| 参数 | 值 |
+|---|---|
+| KEM | DHKEM(X25519, HKDF-SHA256)，`kem_id = 0x0020` |
+| KDF | HKDF-SHA256，`kdf_id = 0x0001` |
+| AEAD | AES-256-GCM，`aead_id = 0x0002`，Nk=32, Nn=12, Nt=16 |
+| mode | `mode_base = 0x00` |
+| info | `"EAV-v0" \|\| fileUuid(16)`（ASCII 前缀 + 容器内随机 UUID） |
+| aad | 与 info 相同（信封绑定文件身份） |
+| 信封格式 | `enc(32) \|\| ct(48)` = **80 字节**，ct = AES-GCM(K, nonce, aad, Kc) |
+
+实现要点：
+- X25519 使用 BouncyCastle 轻量级 API，保证 JVM/Android 行为一致；
+- nonce = `base_nonce XOR I2OSP(0, 12)`（单次封装，seq=0）；
+- 客户端 Decap 参数化：`openEnvelope(..., decap = ...)`，M4 可把 DH 换进 Android Keystore；
+- 验证：RFC 9180 Appendix A.1 官方测试向量（`HpkeRfc9180Test`）。
+
+### 1.2 头部 MAC 密钥派生
+
+```
+Kh = HKDF-Expand(prk = Kc, info = "eav-header-mac" || fileUuid, L = 32)
+MAC = HMAC-SHA256(Kh, headerBytes[0, headerSize - 32])
+```
+
+作用：头与 chunk 表是明文的（流式需要先读），MAC 防止攻击者篡改 chunk 表
+（例如把 offset 指向别处、篡改时长/轨道信息）。Kc 到位后客户端才能验 MAC。
+
+---
+
+## 2. 容器二进制布局
+
+所有整数**大端**。文件 = `[明文头][密文 chunk …]`，无其他区域。
+
+```
+┌────────────────────────────────────────────────────────┐
+│ 固定前缀（48 字节）                                       │
+│ 0   4  magic "EAV1"                                     │
+│ 4   1  version = 0                                      │
+│ 5   1  flags  bit0=HAS_VIDEO bit1=HAS_AUDIO bit2=BLOB   │
+│ 6   2  reserved = 0                                     │
+│ 8   16 fileUuid（随机 16B，= 服务端文件 id 的原始字节）      │
+│ 24  4  headerSize（含 MAC 的头总长）                       │
+│ 28  4  chunkCount                                       │
+│ 32  4  chunkSalt（随机 u32，参与 nonce）                   │
+│ 36  2  trackCount                                       │
+│ 38  2  reserved = 0                                     │
+│ 40  8  totalDurationUs（媒体总时长，blob 为 0）             │
+├────────────────────────────────────────────────────────┤
+│ track 记录 × trackCount（每条 28 + 4 + csdLen 字节）        │
+│  0  1  trackId（0=video, 1=audio）                       │
+│  1  1  codec（0=H264 1=H265 2=AAC 255=OTHER）            │
+│  2  2  reserved                                         │
+│  4  4  timescale                                        │
+│  8  8  durationTs                                       │
+│ 16  2  width / 18 2 height（视频）                        │
+│ 20  2  sampleRate / 22 2 channels（音频）                 │
+│ 24  4  reserved                                         │
+│ 28  4  csdLen，随后 csdLen 字节 csd                        │
+│     csd：H264/H265 = Annex-B 起始码 SPS/PPS；              │
+│          AAC = AudioSpecificConfig                       │
+├────────────────────────────────────────────────────────┤
+│ chunk 表 × chunkCount（每条 20 字节）                      │
+│  0  8  offset（密文在文件中的绝对偏移）                      │
+│  8  4  size（密文长度，含 16B GCM tag）                    │
+│ 12  8  startUs（块内最小展示时间，微秒；blob=0）             │
+├────────────────────────────────────────────────────────┤
+│ MAC（32 字节）：HMAC-SHA256(Kh, 前面所有字节)               │
+├────────────────────────────────────────────────────────┤
+│ chunk 0 密文 ‖ chunk 1 密文 ‖ …                          │
+└────────────────────────────────────────────────────────┘
+```
+
+### 2.1 chunk 加密
+
+```
+nonce = chunkSalt(4B) ‖ I2OSP(chunkIndex, 8)        // 同 key 永不重复
+aad   = "EAV1" ‖ fileUuid(16) ‖ I2OSP(chunkIndex, 4) // 绑定文件与位置
+ciphertext = AES-256-GCM(Kc, nonce, aad, plaintext)  // 输出 = 密文 ‖ tag(16)
+```
+
+- **chunk 按视频关键帧（GOP 边界）切分**（M1 remux 实现），每块可独立解码 → 拖动 = 二分查找 chunk 表 + Range 请求；
+- AAD 绑定阻止跨文件替换与块重排；
+- blob 模式（图片/音频）：整个负载一个 chunk，`FLAG_BLOB` 表示 chunk 明文不做样本分帧。
+
+### 2.2 chunk 明文内的样本分帧（媒体文件）
+
+```
+样本 = trackId(1) ‖ flags(1, bit0=keyframe) ‖ length(4, 大端) ‖ payload(length)
+chunk 明文 = 样本 ‖ 样本 ‖ …（按存储序，块首样本为视频关键帧）
+```
+
+payload 保持原编码访问单元（H.264/H.265 长度分隔 NALU、AAC 原始帧），不解码不重编码。
+
+---
+
+## 3. HTTP API（Ktor 服务端）
+
+除注明外均需 `Authorization: Bearer <token>`；登录口令单用户配置。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/auth/login` | `{"password":…}` → `{"token":…}`（24h 有效） |
+| PUT | `/api/me/pubkey` | `{"publicKey": base64(32B X25519)}` 注册设备公钥（绑定登录态） |
+| GET | `/api/me/pubkey` | 查询已注册公钥 |
+| GET | `/api/library` | 媒体列表（id/title/kind/size/payloadSize/createdAt） |
+| POST | `/api/ingest` | multipart：`title`、`kind(image\|audio\|video)`、`file`；服务端生成 Kc、加密入库。**video 当前 501（M1 实现 remux）** |
+| GET | `/api/files/{id}/header` | 明文头二进制（`application/octet-stream`，含 chunk 表与 MAC） |
+| GET | `/api/files/{id}/key` | `{"envelope": base64(80B HPKE 信封)}` |
+| GET | `/api/files/{id}/data` | 密文；支持 `Range: bytes=a-b`（单区间，206 + Content-Range；越界 416） |
+
+`{id}` = 容器内 fileUuid 的 hex（32 字符）。
+
+### 3.1 播放时序
+
+```
+Client                                Server
+  │ POST /auth/login                   │
+  │──────────── token ────────────────▶│
+  │ GET /library                       │
+  │◀──── 列表 ────────────────────────│
+  │ GET /files/{id}/header             │  ← 明文头（无敏感信息，可缓存）
+  │◀──── 头+chunk表+MAC ──────────────│
+  │ GET /files/{id}/key                │
+  │◀──── HPKE(Kc → pkR) ─────────────│  ← 解封得到 Kc（Keystore 私钥）
+  │ GET /files/{id}/data (Range)       │  ← 按 chunk 边界拉密文，顺手写本地缓存
+  │◀──── 密文 chunk ──────────────────│
+  │ 本地: GCM 解密 → Media3 解码渲染     │
+```
+
+---
+
+## 4. 播放管线（Android，M2 设计）
+
+两层抽象，流式与缓存共用：
+
+```
+ChunkSource（接口）
+ ├─ HttpChunkSource：HTTP Range 拉密文，边读边写缓存文件
+ └─ FileChunkSource：读本地 .eav 缓存（离线）
+
+DecryptingDataSource（media3 DataSource）
+   对上层呈现"逻辑明文文件" = [明文头][chunk0 明文][chunk1 明文]…
+   逻辑偏移 → 所属 chunk → （缺失则）取密文 → GCM 解密 → 拷贝
+   每个 chunk 明文长度 = 密文 size − 16，映射确定
+
+EavExtractor（media3 Extractor）
+   sniff 读 magic → 解析头构造 MediaFormat（csd 来自 track 记录）
+   → SeekMap（chunk 表 startUs 二分）→ 逐样本输出
+   → Media3 负责音画同步、音频轨、Surface 渲染
+```
+
+要点：
+- 解密完全藏在 DataSource 里，Extractor 面对的是普通明文流，职责清晰；
+- seek：目标 us → 二分 chunk 表 → 逻辑偏移 → DataSource 定位（必要时发 Range）；
+- 缓存命中时 `FileChunkSource` 直接本地读，两条路径对上层透明。
+
+---
+
+## 5. 版本与兼容性
+
+- `version` 字段独立于文档版本；解析器对未知 version 拒绝（fail-fast）；
+- 前缀 48 字节固定，track/chunk 记录定长 + TLV 式 csd，扩展时靠 `trackCount/chunkCount` 与 reserved 位；
+- 单 chunk 偏移按 8 字节存储，文件理论上限 2^63；当前实现（Java 数组缓冲）限制单文件 < 2GiB，M5 起改用流式读写解除。
+
+## 6. 已知边界（刻意不防）
+
+1. 已解锁设备的屏幕录制（可选增强：`FLAG_SECURE` 水印/防截屏，M5 讨论）；
+2. 客户端内存中的 Kc（播放必需）；
+3. 服务端拥有 Kc 明文（能解就是信任边界）；
+4. 单用户模型：没有多用户权限与吊销体系。

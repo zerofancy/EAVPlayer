@@ -1,0 +1,269 @@
+package dev.eav.server
+
+import dev.eav.core.EavConstants
+import dev.eav.core.crypto.Hpke
+import dev.eav.core.format.EavBlob
+import dev.eav.core.format.EavReader
+import dev.eav.core.hexToBytes
+import dev.eav.core.toHex
+import io.ktor.http.HttpStatusCode
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.RandomAccessFile
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+@Serializable
+data class MediaEntry(
+    val id: String,        // uuid hex，与容器内 fileUuid 一致
+    val title: String,
+    val kind: String,      // image | audio | video
+    val size: Long,        // EAV 文件总字节数
+    val payloadSize: Int,  // 加密前负载字节数
+    val createdAt: Long,
+    /** base64(nonce(12) || AES-256-GCM(masterKey, contentKey)) —— content key 静态加密存储 */
+    val wrappedKey: String,
+)
+
+/**
+ * 媒体库 + 密钥服务（单用户）。
+ *
+ * 密钥层级：
+ *   master.key（服务端，静态加密 content key）
+ *     └─ content key（每文件一个，AES-256-GCM 加密 chunk）
+ *          ├─ HPKE 封装 → 客户端 X25519 公钥（播放时下发）
+ *          └─ 派生 header MAC 密钥（HKDF）
+ */
+class MediaService(private val dataDir: File, private val password: String) {
+
+    private val mediaDir = File(dataDir, "media").apply { mkdirs() }
+    private val masterKeyFile = File(dataDir, "master.key")
+    private val libraryFile = File(dataDir, "library.json")
+    private val pubkeyFile = File(dataDir, "client-pubkey.bin")
+
+    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
+    private val random = SecureRandom()
+    private val masterKey: ByteArray = loadOrCreateMasterKey()
+
+    private val entries = ConcurrentHashMap<String, MediaEntry>()
+    private val tokens = ConcurrentHashMap<String, Long>() // token -> 过期时间戳
+    @Volatile
+    private var clientPubKey: ByteArray? = loadPubkey()
+
+    init {
+        loadLibrary()
+    }
+
+    // ------------------------------------------------------------------
+    // 认证（单用户口令 → Bearer token）
+    // ------------------------------------------------------------------
+
+    fun login(pw: String): String {
+        if (pw != password) throw UnauthorizedException("bad password")
+        val token = randomHex(32)
+        tokens[token] = System.currentTimeMillis() + TOKEN_TTL_MS
+        return token
+    }
+
+    fun requireAuth(authorizationHeader: String?) {
+        val token = authorizationHeader
+            ?.removePrefix("Bearer")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: throw UnauthorizedException("missing bearer token")
+        val exp = tokens[token] ?: throw UnauthorizedException("invalid token")
+        if (exp < System.currentTimeMillis()) {
+            tokens.remove(token)
+            throw UnauthorizedException("token expired")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 客户端公钥（注册时绑定到登录态，防止公钥替换攻击）
+    // ------------------------------------------------------------------
+
+    fun putPubkey(raw: ByteArray) {
+        if (raw.size != 32) throw BadRequestException("X25519 public key must be 32 bytes, got ${raw.size}")
+        pubkeyFile.writeBytes(raw)
+        clientPubKey = raw
+    }
+
+    fun getPubkey(): ByteArray =
+        clientPubKey ?: throw UnauthorizedException("no public key registered; PUT /api/me/pubkey first")
+
+    // ------------------------------------------------------------------
+    // 入库（当前为 blob 模式：图片/音频整负载单 chunk；视频 remux 属于 M1）
+    // ------------------------------------------------------------------
+
+    fun ingestBlob(title: String, kind: String, payload: ByteArray): MediaEntry {
+        if (kind !in SUPPORTED_KINDS) throw BadRequestException("kind must be one of $SUPPORTED_KINDS")
+        if (kind == "video") {
+            throw ApiException(HttpStatusCode.NotImplemented, "video ingest (MP4 remux) is planned for milestone M1")
+        }
+        if (payload.isEmpty()) throw BadRequestException("empty payload")
+
+        val uuid = randomBytes(16)
+        val contentKey = randomBytes(32)
+        val chunkSalt = random.nextInt()
+        val fileBytes = EavBlob.encrypt(contentKey, uuid, chunkSalt, EavConstants.FLAG_BLOB, payload)
+
+        val id = uuid.toHex()
+        val file = File(mediaDir, "$id.eav")
+        file.writeBytes(fileBytes)
+
+        val entry = MediaEntry(
+            id = id,
+            title = title.ifBlank { "untitled" },
+            kind = kind,
+            size = fileBytes.size.toLong(),
+            payloadSize = payload.size,
+            createdAt = System.currentTimeMillis(),
+            wrappedKey = wrapKey(contentKey),
+        )
+        entries[id] = entry
+        saveLibrary()
+        return entry
+    }
+
+    // ------------------------------------------------------------------
+    // 查询 / 读取
+    // ------------------------------------------------------------------
+
+    fun library(): List<MediaEntry> = entries.values.sortedByDescending { it.createdAt }
+
+    fun entry(id: String): MediaEntry = entries[id] ?: throw NotFoundException("no such file: $id")
+
+    /** 读取明文头（前 48 字节解析 headerSize 后整段读出，含 MAC）。 */
+    fun headerBytes(id: String): ByteArray {
+        val file = mediaFile(id)
+        RandomAccessFile(file, "r").use { raf ->
+            val head = ByteArray(EavConstants.PREFIX_SIZE)
+            raf.readFully(head)
+            val prefix = EavReader.parsePrefix(head)
+            if (prefix.headerSize < EavConstants.PREFIX_SIZE || prefix.headerSize > MAX_HEADER_SIZE) {
+                throw BadRequestException("implausible header size ${prefix.headerSize}")
+            }
+            val all = ByteArray(prefix.headerSize)
+            raf.seek(0)
+            raf.readFully(all)
+            return all
+        }
+    }
+
+    /** 用注册的客户端公钥 HPKE 封装 content key 下发。info/aad 均绑定 fileUuid。 */
+    fun keyEnvelope(id: String): ByteArray {
+        val entry = entry(id)
+        val contentKey = unwrapKey(entry.wrappedKey)
+        val uuid = id.hexToBytes()
+        val info = EavConstants.hpkeInfo(uuid)
+        return Hpke.sealToPublicKey(getPubkey(), info, contentKey, aad = info)
+    }
+
+    class DataSlice(
+        val bytes: ByteArray,
+        val status: HttpStatusCode,
+        val contentRange: String?,
+    )
+
+    /** Range 请求读取密文（单区间；不支持多区间）。 */
+    fun readData(id: String, rangeHeader: String?): DataSlice {
+        val file = mediaFile(id)
+        val len = file.length()
+        if (rangeHeader == null) {
+            return DataSlice(file.readBytes(), HttpStatusCode.OK, null)
+        }
+        val match = RANGE_REGEX.matchEntire(rangeHeader.trim())
+            ?: throw BadRequestException("unsupported Range: $rangeHeader")
+        val start = match.groupValues[1].toLong()
+        val endIncl = if (match.groupValues[2].isEmpty()) len - 1
+        else match.groupValues[2].toLong().coerceAtMost(len - 1)
+        if (start > endIncl || start >= len) {
+            return DataSlice(ByteArray(0), HttpStatusCode.RequestedRangeNotSatisfiable, "bytes */$len")
+        }
+        val count = (endIncl - start + 1).toInt()
+        val buf = ByteArray(count)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            raf.readFully(buf)
+        }
+        return DataSlice(buf, HttpStatusCode.PartialContent, "bytes $start-$endIncl/$len")
+    }
+
+    // ------------------------------------------------------------------
+    // 密钥材料
+    // ------------------------------------------------------------------
+
+    private fun wrapKey(contentKey: ByteArray): String {
+        val nonce = randomBytes(12)
+        return Base64.getEncoder().encodeToString(nonce + gcm(contentKey = masterKey, nonce = nonce, data = contentKey, encrypt = true))
+    }
+
+    private fun unwrapKey(wrappedB64: String): ByteArray {
+        val data = Base64.getDecoder().decode(wrappedB64)
+        require(data.size > 12) { "bad wrapped key" }
+        return gcm(contentKey = masterKey, nonce = data.copyOfRange(0, 12), data = data.copyOfRange(12, data.size), encrypt = false)
+    }
+
+    private fun gcm(contentKey: ByteArray, nonce: ByteArray, data: ByteArray, encrypt: Boolean): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val mode = if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE
+        cipher.init(mode, SecretKeySpec(contentKey, "AES"), GCMParameterSpec(128, nonce))
+        return cipher.doFinal(data)
+    }
+
+    private fun loadOrCreateMasterKey(): ByteArray {
+        if (masterKeyFile.exists()) {
+            val key = masterKeyFile.readBytes()
+            require(key.size == 32) { "master.key must be 32 bytes" }
+            return key
+        }
+        val key = randomBytes(32)
+        masterKeyFile.writeBytes(key)
+        return key
+    }
+
+    private fun loadPubkey(): ByteArray? =
+        if (pubkeyFile.exists() && pubkeyFile.length() == 32L) pubkeyFile.readBytes() else null
+
+    // ------------------------------------------------------------------
+    // 元数据持久化（library.json）
+    // ------------------------------------------------------------------
+
+    @Synchronized
+    private fun loadLibrary() {
+        if (!libraryFile.exists()) return
+        val snapshot = json.decodeFromString<LibraryList>(libraryFile.readText())
+        snapshot.entries.forEach { entries[it.id] = it }
+    }
+
+    @Synchronized
+    private fun saveLibrary() {
+        libraryFile.writeText(json.encodeToString(LibraryList(entries.values.toList())))
+    }
+
+    private fun mediaFile(id: String): File {
+        if (!ID_REGEX.matches(id)) throw BadRequestException("bad file id")
+        val file = File(mediaDir, "$id.eav")
+        if (!file.exists()) throw NotFoundException("no such file: $id")
+        return file
+    }
+
+    private fun randomBytes(n: Int): ByteArray = ByteArray(n).also { random.nextBytes(it) }
+    private fun randomHex(n: Int): String = randomBytes(n).toHex()
+
+    companion object {
+        private const val TOKEN_TTL_MS = 24L * 60 * 60 * 1000
+        private const val MAX_HEADER_SIZE = 64 * 1024 * 1024
+        private val SUPPORTED_KINDS = setOf("image", "audio", "video")
+        private val RANGE_REGEX = Regex("bytes=(\\d+)-(\\d*)")
+        private val ID_REGEX = Regex("[0-9a-f]{32}")
+    }
+}
+
+@Serializable
+data class LibraryList(val entries: List<MediaEntry> = emptyList())
