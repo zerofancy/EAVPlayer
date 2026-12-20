@@ -9,6 +9,7 @@ import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
@@ -26,7 +27,42 @@ import java.util.Base64
 @Serializable data class KeyResponse(val envelope: String)    // base64(enc(32) || ct(48))
 @Serializable data class LibraryResponse(val items: List<MediaEntry>)
 
+private val HOME_HTML = """
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EAVPlayer · 技术验证 demo</title>
+<style>
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 40rem; margin: 4rem auto; padding: 0 1.5rem; color: #222; line-height: 1.7; }
+  h1 { font-size: 1.5rem; }
+  .tag { display: inline-block; background: #fff3cd; border: 1px solid #ffecb5; color: #8a6d3b;
+         border-radius: 999px; padding: .15rem .7rem; font-size: .85rem; }
+  code { background: #f4f4f4; padding: .1rem .35rem; border-radius: 4px; font-size: .9em; }
+  a { color: #0969da; }
+  footer { margin-top: 2.5rem; font-size: .85rem; color: #777; border-top: 1px solid #eee; padding-top: 1rem; }
+</style>
+</head>
+<body>
+  <h1>EAVPlayer <span class="tag">技术验证 demo</span></h1>
+  <p>私有云加密媒体播放器（CS 架构学习项目）：私有 EAV 容器 + AES-256-GCM 分块加密
+     + HPKE/X25519 密钥分发。</p>
+  <p>API 入口：<code>/api</code>（登录、媒体库、header / key / data），
+     接口说明见仓库中的 <code>docs/EAV-SPEC-v0.md</code>。</p>
+  <p>源码：<a href="https://github.com/zerofancy/EAVPlayer" target="_blank" rel="noopener">
+     github.com/zerofancy/EAVPlayer</a></p>
+  <footer>本服务仅用于技术验证，请勿存放敏感内容。</footer>
+</body>
+</html>
+""".trimIndent()
+
 fun Application.apiRouting(service: MediaService) = routing {
+    get("/") {
+        call.respondText(HOME_HTML, ContentType.Text.Html)
+    }
+
     route("/api") {
         post("/auth/login") {
             val req = call.receive<LoginRequest>()
