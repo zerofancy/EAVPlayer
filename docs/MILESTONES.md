@@ -112,53 +112,39 @@
 
 ---
 
-## 🚧 M2 — 本地文件播放（第一个"动起来"里程碑）
+## ✅ M2 — 本地文件播放（第一个"动起来"里程碑）
+
+> **验收记录（2026-12-20）**：
+> - **根因与修复**：此前模拟器 `c2.goldfish.h264` 解码器收不到输出帧，根因为两处格式不匹配：
+>   1. MP4 `mdat` 中 H.264/H.265 样本为 AVCC/HVCC 长度前缀形态，而轨道 `csd` 为 Annex-B 起始码形态；
+>      修复：`Mp4Parser` 解析 `avcC`/`hvcC` 的 `nalLengthSize`，`EavRemux` 入库时统一转为 Annex-B 起始码分隔（不重编码），同步更新 `docs/EAV-SPEC-v0.md` §2.2。
+>   2. `EavExtractor` 原本把 H.264 的 SPS+PPS 拼在单个 `csd-0` 中，未按 NALU 拆成 `csd-0`/`csd-1`（与 Media3 `Mp4Extractor` 不一致）；
+>      修复：H.264 按起始码拆分为 `csd-0`/`csd-1`，H.265 保持单个合并 `csd-0`（与 Android `video/hevc` / Media3 `HevcConfig` 一致）。
+> - **模拟器实测（AVD `eavtest`，`full.eav` 629MB，H.264 720p23.976 + AAC，44:16）**：
+>   - 起播正常出画并持续推进：`00:00 → 00:09 → 00:17`，SurfaceView BLAST 层以 `23.98 Hz` 持续刷新视频帧；
+>   - 拖动（seek）正常：前向拖至 `06:34`、`22:08`（中点），后向拖至 `04:41`，拖动后视频帧时间戳持续推进、音频 `AudioTrack` 正常播放（全片 44:17 播放实测 `xruns=0`）、`logcat *:E` 无异常；
+>   - `PlayerActivity` / `EavExtractor` / `EavDataSource` 诊断探针已全部移除。
+> - **自动化测试（40 个全绿）**：`eav-core` 25（含新增 `AvccSampleToAnnexBTest` 7 个 + `EavRemuxTest` Annex-B 逐样本断言）、`server` 4、`app` 11（含 `FormatDiffTest` csd 逐字节与 Annex-B 回归断言、`EavDataSourceTest`、`EavExtractorTest`、`ExoPlayerFlowSimulationTest`、`RealFileDataSourceTest`）。
 
 **目标**：Android 上播一个 `.eav` 文件，音画同步、可拖动。
 
-- [x] **格式前置变更**：样本分帧 6B → 14B（加入 ptsUs）——Extractor 需逐样本时间戳，
-  块内时间无法从 startUs 可靠插值（VFR/丢帧）；已同步 SPEC §2.2 与全部测试
+- [x] **格式前置变更**：
+  - 样本分帧 6B → 14B（加入 `ptsUs`）——Extractor 需逐样本时间戳，块内时间无法从 `startUs` 可靠插值（VFR/丢帧）
+  - 视频样本入库统一 AVCC/HVCC → Annex-B（与 `csd` 形态一致）；均已同步 SPEC §2.2 与全部测试
 - [x] `EavDataSource`：把密文文件呈现为"逻辑明文文件"（header ‖ chunk 明文…，
   明文长度 = 密文 size − 16），打开时用 contentKey 校验头部 MAC，单块内存缓存，
   二分定位 + 跨块拼接；M3 换 HttpChunkSource 实现同一 `DataSource` 接口即可
 - [x] `EavExtractor` 实现：
-  - 读头 → 各轨 `Format`（`setInitializationData`：Annex-B SPS/PPS、ASC）→ `endTracks`
+  - 读头 → 各轨 `Format`（H.264 拆分 `csd-0`/`csd-1`、H.265 合并 `csd-0`、AAC ASC）→ `endTracks`
   - `EavSeekMap`：chunk 表 `startUs` 二分 → 逻辑字节偏移（`SeekPoint(timeUs, position)`）
   - 逐样本：14B 分帧 → `sampleData`/`sampleMetadata`（pts + KEY_FRAME 标志）
   - `seek(position, timeUs)`：position==0 重读头；否则输入必在块首，顺序读续上
 - [x] `PlayerActivity`（media3 `ProgressiveMediaSource.Factory` + `PlayerView`）+
       MainActivity「播放本地 EAV」入口（`.key` sidecar 提供 content key）
-- [x] JVM 单测 8 个（`EavDataSourceTest` 4 + `EavExtractorTest` 4）：
+- [x] JVM 单测（`app` 11 个 + `eav-core` `AvccSampleToAnnexBTest` 7 个）：
   逻辑流逐字节、跨块小缓冲读、seek 切片、错钥拒绝、截断容错、
-  Format/csd、样本顺序/pts/关键帧、seekMap 时间→偏移、seek 后不重读头、sniff 拒绝
-- [x] 真机/模拟器播放验证环境：无头模拟器（AVD eavtest，TCG/swiftshader）+ adb 自动化驱动
-- [ ] **播放卡死问题（进行中，根因链已定位到最后一环）**：
-
-  **已确认正常**：数据层逐字节正确（JVM 测试 + 与 Mp4Extractor 样本时间戳/大小完全一致）；
-  设备上：头解析 ✓、时长 44:16 ✓、双轨选中 ✓、已缓冲 53 秒 ✓、音视频解码器均创建 ✓、
-  surface 绑定 ✓、doSomeWork 调度正常 ✓、加载控制正常 ✓。
-  （注：诊断中曾把 `bufferedPosition` 毫秒误读为微秒，走了不少弯路。）
-
-  **卡死根因链（逐级反射调用确认）**：
-  ```
-  state 永远 BUFFERING
-    ← MediaCodecVideoRenderer.isReady()=false
-    ← VideoFrameReleaseControl.isReady(true)=false   ← 等 firstFrameState=FIRST_FRAME_RENDERED
-    ← 首帧从未渲染
-    ← hasOutputBuffer=false（codec 无输出）
-    ← feedInputBuffer()=false
-    ← AsynchronousMediaCodecAdapter.dequeueInputBufferIndex()=-1   ← 没有可用输入缓冲！
-    ← codec（c2.goldfish.h264）已 configure+surface+建池，但异步缓冲回调链停摆
-       （启动时出现过一次 "Ignoring stale input buffer done callback ... flush"）
-  ```
-  音频渲染器全链正常（inputFmt=audio/mp4a-latm、isReady=true），只有视频卡在喂入。
-
-  **与 MP4 对照组的剩余差异**（下一步排查方向）：
-  1. Format 修饰字段：frameRate=23.976 vs -1、colorInfo 缺失、bitrate/id/container（已部分补齐）
-  2. 启动时序中的 disable/flush（异步 adapter 在 flush 后缓冲回调未恢复？）
-  3. **下一步：对 MP4 对照组跑同一组 feedInputBuffer/codec 状态探针，二分出差异点**
-
-  诊断探针代码暂留在 `PlayerActivity`（log tag `EavPlayer`，M2 完成后移除）。
+  Format/csd 逐字节对账、样本顺序/pts/关键帧/Annex-B 起始码、seekMap 时间→偏移、seek 后不重读头、sniff 拒绝
+- [x] 模拟器端到端播放与拖动验收（AVD `eavtest`）+ 移除所有诊断探针
 
 **验收**：M1c 的样例视频在真机/模拟器上播放、拖动、音画同步正常。
 
@@ -220,4 +206,4 @@ M0 ─▶ M1a ─▶ M1b ─▶ M1d
                       M5（可选增强）
 ```
 
-**当前卡点**：M2（本地文件播放）。数据层已完全正确（M1c 已验收），下一步让画面在 Android 上动起来。
+**当前进度**：M2（本地文件播放）已验收完成；下一步进入 M3（流式播放 + 边下边写缓存）。

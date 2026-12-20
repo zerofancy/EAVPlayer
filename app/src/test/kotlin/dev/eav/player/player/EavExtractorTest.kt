@@ -113,8 +113,10 @@ class EavExtractorTest {
         assertEquals(MimeTypes.VIDEO_H264, vf.sampleMimeType)
         assertEquals(640, vf.width)
         assertEquals(360, vf.height)
-        assertContentEquals(byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce.toByte()),
-            vf.initializationData[0])
+        // csd 按 NALU 拆分为 csd-0/csd-1（与 Mp4Extractor 输出结构一致）
+        assertEquals(2, vf.initializationData.size)
+        assertContentEquals(byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e), vf.initializationData[0])
+        assertContentEquals(byteArrayOf(0, 0, 0, 1, 0x68, 0xce.toByte()), vf.initializationData[1])
         val af = assertNotNull(audio.format)
         assertEquals(MimeTypes.AUDIO_AAC, af.sampleMimeType)
         assertEquals(48000, af.sampleRate)

@@ -27,7 +27,8 @@ data class RemuxStats(
  *
  * - 样本按文件偏移（存储/解码交错序）合并双轨；
  * - 遇到视频同步样本（stss）即开启新 chunk —— 每块以 IDR 起始，可独立解码（拖动 = 跳块）；
- * - chunk 明文 = 样本分帧序列 [trackId|flags|len|payload]，payload 保持原编码字节；
+ * - chunk 明文 = 样本分帧序列 [trackId|flags|ptsUs|len|payload]；视频 payload 从 AVCC
+ *   （长度前缀）转为 Annex-B（起始码分隔）后入库，与 csd 形态一致，解码器可直接消费；
  * - 逐 chunk AES-256-GCM 加密，头部含轨信息（csd：Annex-B SPS/PPS、AudioSpecificConfig）与 chunk 表。
  *
  * 已知限制：忽略 elst（edit list），每轨单 sample description（见 Mp4Parser 注释）。
@@ -84,8 +85,23 @@ object EavRemux {
         // 每块起始展示时间 = 块内最小 pts（用于 seek 二分）
         val chunkStarts = groups.map { group -> group.minOf { ptsUs(it) } }
 
-        // ---- 3. 各 chunk 明文大小（分帧 6B 头 + 载荷）----
-        val plainSizes = groups.map { g -> g.sumOf { SAMPLE_HEADER + it.size.toLong() }.toInt() }
+        // ---- 3. 各 chunk 明文大小（分帧 14B 头 + 载荷）----
+        // 视频载荷入库前把 AVCC（长度前缀）转成 Annex-B（起始码分隔）：
+        // 容器内 csd 与样本统一为 Annex-B，解码器可直接消费（与 Media3 Mp4Extractor 输出一致）。
+        val nalLengthSizeByTrack = doc.tracks.associate { it.trackId to it.nalLengthSize }
+        fun payloadOf(raf: RandomAccessFile, sample: Mp4Sample): ByteArray {
+            val raw = ByteArray(sample.size)
+            raf.seek(sample.offset)
+            raf.readFully(raw)
+            val nls = nalLengthSizeByTrack[sample.trackId] ?: 0
+            return if (nls > 0) Mp4Parser.avccSampleToAnnexB(raw, nls) else raw
+        }
+        val plainSizes = ArrayList<Int>(groups.size)
+        RandomAccessFile(source, "r").use { raf ->
+            for (g in groups) {
+                plainSizes += g.sumOf { SAMPLE_HEADER + payloadOf(raf, it).size.toLong() }.toInt()
+            }
+        }
 
         // ---- 4. 头部（offset 依赖 headerSize，两次构建定长一致）----
         var flags = 0
@@ -121,9 +137,7 @@ object EavRemux {
                 val plain = ByteArray(plainSizes[i])
                 var pos = 0
                 for (sample in group) {
-                    val payload = ByteArray(sample.size)
-                    raf.seek(sample.offset)
-                    raf.readFully(payload)
+                    val payload = payloadOf(raf, sample)
                     val framed = SampleFraming.write(sample.trackId, sample.keyframe, ptsUs(sample), payload)
                     framed.copyInto(plain, pos)
                     pos += framed.size

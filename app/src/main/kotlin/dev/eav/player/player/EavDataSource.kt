@@ -41,7 +41,6 @@ class EavDataSource(
 
     private var cachedIndex = -1
     private var cachedPlaintext: ByteArray? = null
-    private var readCount = 0
 
     override fun addTransferListener(transferListener: TransferListener) = Unit
 
@@ -80,8 +79,6 @@ class EavDataSource(
             }
             chunkStart = starts
             totalLength = pos
-            readCount = 0
-            android.util.Log.i("EavPlayer", "DS open header=${header.headerSize} chunks=${header.chunks.size} total=$totalLength")
 
             val start = dataSpec.position
             if (start < 0 || start > totalLength) throw IOException("bad position $start")
@@ -99,7 +96,6 @@ class EavDataSource(
     override fun read(target: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (position >= totalLength) {
-            if (readCount++ < 200) android.util.Log.i("EavPlayer", "DS EOF at $position/$totalLength")
             return C.RESULT_END_OF_INPUT
         }
         val header = this.header ?: throw IOException("not opened")
@@ -123,9 +119,6 @@ class EavDataSource(
                 position += n
                 written += n
             }
-        }
-        if (readCount++ < 40 || readCount % 200 == 0) {
-            android.util.Log.i("EavPlayer", "DS read pos=${position - written}+$written -> $position (req=$length)")
         }
         return written
     }
@@ -176,7 +169,6 @@ class EavDataSource(
         } catch (e: Exception) {
             throw IOException("chunk $index decrypt failed (corrupted?)", e)
         }
-        android.util.Log.i("EavPlayer", "DS decrypt chunk[$index] ${cipherBytes.size}->${plain.size}")
         cachedIndex = index
         cachedPlaintext = plain
         return plain

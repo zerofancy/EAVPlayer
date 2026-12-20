@@ -34,7 +34,6 @@ class EavExtractor : Extractor {
 
     private var output: ExtractorOutput? = null
     private var headerDone = false
-    private var sampleCount = 0
     private var trackOutputs: Map<Int, TrackOutput> = emptyMap()
 
     override fun sniff(input: ExtractorInput): Boolean = try {
@@ -50,7 +49,6 @@ class EavExtractor : Extractor {
     }
 
     override fun seek(position: Long, timeUs: Long) {
-        android.util.Log.i("EavPlayer", "EX seek pos=$position time=$timeUs headerDone=$headerDone")
         if (position == 0L) headerDone = false // 回到流首 → 重读头
     }
 
@@ -97,13 +95,8 @@ class EavExtractor : Extractor {
         }
         if (outputs.isEmpty()) throw IOException("EAV 文件没有可解码的轨道")
         output.endTracks()
-        val sm = EavSeekMap(header)
-        output.seekMap(sm)
+        output.seekMap(EavSeekMap(header))
         trackOutputs = outputs
-        android.util.Log.i(
-            "EavPlayer",
-            "EX header size=${header.headerSize} tracks=${outputs.keys} chunks=${header.chunks.size} dur=${header.totalDurationUs} seek0=${sm.getSeekPoints(0).first.position}",
-        )
     }
 
     private fun readSample(input: ExtractorInput): Int {
@@ -120,7 +113,6 @@ class EavExtractor : Extractor {
         var length = 0
         for (i in 0 until 4) length = (length shl 8) or (head[10 + i].toInt() and 0xff)
         if (length < 0 || length > MAX_SAMPLE) {
-            android.util.Log.e("EavPlayer", "EX BAD sample len=$length head=${head.joinToString(",") { b -> "%02x".format(b) }} inPos=${input.position}")
             throw IOException("bad sample length $length")
         }
 
@@ -128,10 +120,6 @@ class EavExtractor : Extractor {
             ?: throw IOException("sample references unknown track $trackId")
 
         val payload = ByteArray(length)
-        if (sampleCount < 5) {
-            android.util.Log.i("EavPlayer", "EX sample#$sampleCount track=$trackId pts=$ptsUs len=$length key=$keyframe inPos=${input.position}")
-        }
-        sampleCount++
         try {
             input.readFully(payload, 0, length, /* allowEndOfInput = */ false)
         } catch (e: EOFException) {
@@ -157,10 +145,11 @@ class EavExtractor : Extractor {
                 builder.setSampleMimeType(MimeTypes.VIDEO_H264)
                     .setContainerMimeType("video/mp4")
                     .setWidth(track.width).setHeight(track.height)
-                    .setInitializationData(listOf(track.csd))
+                    .setInitializationData(splitAnnexB(track.csd))
                     .build()
 
             track.trackId == VIDEO_TRACK_ID && track.codec == dev.eav.core.format.Codec.H265 ->
+                // Android MediaCodec video/hevc 要求 VPS+SPS+PPS 拼在单个 csd-0（与 Media3 HevcConfig 一致）
                 builder.setSampleMimeType(MimeTypes.VIDEO_H265)
                     .setContainerMimeType("video/mp4")
                     .setWidth(track.width).setHeight(track.height)
@@ -175,6 +164,36 @@ class EavExtractor : Extractor {
                     .build()
 
             else -> null
+        }
+    }
+
+    /**
+     * Annex-B csd → 按 NALU 拆分的初始化缓冲列表（SPS、PPS…，起始码保留在缓冲开头）。
+     * 与 Mp4Extractor 输出的 csd-0/csd-1 结构一致，解码器（如 c2.goldfish.h264）要求
+     * csd 形态与样本字节格式匹配（样本已由 remux 转为 Annex-B）。
+     */
+    private fun splitAnnexB(csd: ByteArray): List<ByteArray> {
+        val starts = ArrayList<Int>()
+        var i = 0
+        while (i + 3 <= csd.size) {
+            val codeLen = when {
+                i + 4 <= csd.size &&
+                    csd[i] == 0.toByte() && csd[i + 1] == 0.toByte() &&
+                    csd[i + 2] == 0.toByte() && csd[i + 3] == 1.toByte() -> 4
+                csd[i] == 0.toByte() && csd[i + 1] == 0.toByte() && csd[i + 2] == 1.toByte() -> 3
+                else -> 0
+            }
+            if (codeLen > 0) {
+                starts += i
+                i += codeLen
+            } else {
+                i++
+            }
+        }
+        if (starts.isEmpty()) return listOf(csd) // 无起始码：原样单缓冲
+        return starts.mapIndexed { idx, start ->
+            val end = if (idx + 1 < starts.size) starts[idx + 1] else csd.size
+            csd.copyOfRange(start, end)
         }
     }
 

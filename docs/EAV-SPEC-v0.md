@@ -137,7 +137,9 @@ ptsUs 为样本展示时间（微秒，绝对值）：Extractor 需逐样本时�
 chunk 明文 = 样本 ‖ 样本 ‖ …（按存储序，块首样本为视频关键帧）
 ```
 
-payload 保持原编码访问单元（H.264/H.265 长度分隔 NALU、AAC 原始帧），不解码不重编码。
+payload 保持原编码访问单元（不解码不重编码）：
+- **H.264 / H.265**：Annex-B 起始码分隔 NALU（`00 00 00 01 || nalu ...`，remux 入库时将 MP4 中的 AVCC/HVCC 长度前缀转为起始码，与 track `csd` 形态保持一致，解码器可直接消费）；
+- **AAC**：原始帧（与 track `csd` 中的 AudioSpecificConfig 配套）。
 
 ---
 

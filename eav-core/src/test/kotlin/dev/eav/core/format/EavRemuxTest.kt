@@ -91,7 +91,8 @@ class EavRemuxTest {
             assertTrue(header.totalDurationUs in 5_900_000..6_100_000,
                 "时长应约 6s，实际 ${header.totalDurationUs}us")
 
-            // ---- 逐样本比对：解密后按轨还原，与 MP4 原样本字节一致 ----
+            // ---- 逐样本比对：解密后按轨还原，视频样本为原样本 AVCC→Annex-B 后的字节 ----
+            // （容器内视频样本统一 Annex-B，与 csd 形态一致，解码器可直接消费）
             val decrypted = EavReader.decryptAll(header, contentKey, eavBytes)
             val perTrack = HashMap<Int, MutableList<Pair<Boolean, ByteArray>>>()
             for ((index, chunk) in decrypted.withIndex()) {
@@ -113,13 +114,16 @@ class EavRemuxTest {
             val outAudio = perTrack[Mp4Document.AUDIO_TRACK] ?: error("无音频样本")
             assertEquals(video.samples.size, outVideo.size)
             assertEquals(audio.samples.size, outAudio.size)
-            // 载荷字节逐样本一致（存储序 = 每轨 stbl 序）
+            // 载荷字节逐样本一致（存储序 = 每轨 stbl 序）；视频为 Annex-B 形态
+            assertTrue(video.nalLengthSize in 1..4, "视频轨应有 AVCC 长度前缀宽度，实际 ${video.nalLengthSize}")
             video.samples.forEachIndexed { i, orig ->
                 assertTrue(orig.keyframe == outVideo[i].first, "视频样本 $i 关键帧标志不一致")
-                assertContentEqualsCompat(
-                    readSample(mp4, orig.offset, orig.size),
-                    outVideo[i].second,
-                )
+                val expected = Mp4Parser.avccSampleToAnnexB(readSample(mp4, orig.offset, orig.size), video.nalLengthSize)
+                assertContentEqualsCompat(expected, outVideo[i].second)
+                val p = outVideo[i].second
+                val annexB = (p.size >= 4 && p[0] == 0.toByte() && p[1] == 0.toByte() && p[2] == 0.toByte() && p[3] == 1.toByte()) ||
+                    (p.size >= 3 && p[0] == 0.toByte() && p[1] == 0.toByte() && p[2] == 1.toByte())
+                assertTrue(annexB, "视频样本 $i 应以 Annex-B 起始码开头")
             }
             audio.samples.forEachIndexed { i, orig ->
                 assertContentEqualsCompat(

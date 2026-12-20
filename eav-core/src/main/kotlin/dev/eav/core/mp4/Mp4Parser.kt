@@ -39,6 +39,8 @@ class Mp4Track(
     val channels: Int,
     val csd: ByteArray,
     val samples: List<Mp4Sample>,
+    /** 视频样本 AVCC 长度前缀字节数（avcC/hvcC 的 lengthSizeMinusOne+1）；非视频为 0 */
+    val nalLengthSize: Int = 0,
 ) {
     val durationUs: Long get() = if (timescale > 0) durationTs * 1_000_000L / timescale else 0
     fun ptsUs(pts: Long): Long = if (timescale > 0) pts * 1_000_000L / timescale else 0
@@ -191,21 +193,26 @@ object Mp4Parser {
         var sampleRate = 0
         var channels = 0
         var csd = ByteArray(0)
+        var nalLengthSize = 0
 
         when (entry.type) {
             "avc1", "avc3" -> {
                 codec = Codec.H264
                 width = readU16(moov, entry.contentStart + 24)
                 height = readU16(moov, entry.contentStart + 26)
-                csd = child(moov, entry.contentStart + 78, entry.end, "avcC")?.let { avcCToAnnexB(moov, it) }
+                val avcC = child(moov, entry.contentStart + 78, entry.end, "avcC")
                     ?: throw Mp4Exception("avc1 轨缺少 avcC")
+                csd = avcCToAnnexB(moov, avcC)
+                nalLengthSize = (moov[avcC.bodyStart + 4].toInt() and 0x03) + 1 // lengthSizeMinusOne
             }
             "hvc1", "hev1" -> {
                 codec = Codec.H265
                 width = readU16(moov, entry.contentStart + 24)
                 height = readU16(moov, entry.contentStart + 26)
-                csd = child(moov, entry.contentStart + 78, entry.end, "hvcC")?.let { hvcCToAnnexB(moov, it) }
+                val hvcC = child(moov, entry.contentStart + 78, entry.end, "hvcC")
                     ?: throw Mp4Exception("hvc1 轨缺少 hvcC")
+                csd = hvcCToAnnexB(moov, hvcC)
+                nalLengthSize = (moov[hvcC.bodyStart + 21].toInt() and 0x03) + 1 // lengthSizeMinusOne
             }
             "mp4a" -> {
                 codec = Codec.AAC
@@ -266,6 +273,7 @@ object Mp4Parser {
             width = width, height = height,
             sampleRate = sampleRate, channels = channels,
             csd = csd, samples = out,
+            nalLengthSize = nalLengthSize,
         )
     }
 
@@ -413,6 +421,30 @@ object Mp4Parser {
                 val len = readU16(data, pos); pos += 2
                 out.write(START_CODE); out.write(data, pos, len); pos += len
             }
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * AVCC/HVCC 样本（长度前缀分隔的 NALU）→ Annex-B（起始码分隔）。
+     *
+     * mp4 mdat 中 H264/H265 样本是 `[len|nalu]…`（len 为 [nalLengthSize] 字节大端），
+     * 解码器与 Annex-B 形态的 csd 配套时要求样本同样为起始码分隔（Media3 Mp4Extractor
+     * 即输出此形态）。remux 入库时调用本函数转换，容器内视频样本统一为 Annex-B。
+     */
+    fun avccSampleToAnnexB(payload: ByteArray, nalLengthSize: Int): ByteArray {
+        require(nalLengthSize in 1..4) { "nalLengthSize 非法: $nalLengthSize" }
+        val out = java.io.ByteArrayOutputStream(payload.size + 8)
+        var pos = 0
+        while (pos < payload.size) {
+            if (pos + nalLengthSize > payload.size) throw Mp4Exception("样本尾部截断的 NALU 长度前缀")
+            var len = 0
+            for (i in 0 until nalLengthSize) len = (len shl 8) or (payload[pos + i].toInt() and 0xFF)
+            pos += nalLengthSize
+            if (len <= 0 || pos + len > payload.size) throw Mp4Exception("NALU 长度非法: $len")
+            out.write(START_CODE)
+            out.write(payload, pos, len)
+            pos += len
         }
         return out.toByteArray()
     }
