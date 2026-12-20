@@ -182,23 +182,26 @@ class EavFormatTest {
 
     @Test
     fun sampleFramingRoundtrip() {
-        val s1 = SampleFraming.write(trackId = 0, keyframe = true, payload = ByteArray(100) { 1 })
-        val s2 = SampleFraming.write(trackId = 1, keyframe = false, payload = ByteArray(7) { 2 })
-        val s3 = SampleFraming.write(trackId = 0, keyframe = false, payload = ByteArray(0) { 3 })
+        val s1 = SampleFraming.write(trackId = 0, keyframe = true, ptsUs = 0L, payload = ByteArray(100) { 1 })
+        val s2 = SampleFraming.write(trackId = 1, keyframe = false, ptsUs = 41_708L, payload = ByteArray(7) { 2 })
+        val s3 = SampleFraming.write(trackId = 0, keyframe = false, ptsUs = -42_000L, payload = ByteArray(0) { 3 })
         val reader = SampleFraming.Reader(s1 + s2 + s3)
 
         val r1 = reader.next()
         assertEquals(0, r1.trackId)
         assertEquals(true, r1.keyframe)
+        assertEquals(0L, r1.ptsUs)
         assertEquals(100, r1.payload.size)
 
         val r2 = reader.next()
         assertEquals(1, r2.trackId)
         assertEquals(false, r2.keyframe)
+        assertEquals(41_708L, r2.ptsUs)
         assertEquals(7, r2.payload.size)
 
         val r3 = reader.next()
         assertEquals(0, r3.trackId)
+        assertEquals(-42_000L, r3.ptsUs) // 有符号 pts（ctts v1 可为负偏移）
         assertEquals(0, r3.payload.size)
 
         assertEquals(false, reader.hasNext())
@@ -206,7 +209,7 @@ class EavFormatTest {
 
     @Test
     fun sampleFramingRejectsTruncation() {
-        val s = SampleFraming.write(0, true, ByteArray(50))
+        val s = SampleFraming.write(0, true, 0L, ByteArray(50))
         assertFailsWith<EavFormatException> { SampleFraming.Reader(s.copyOf(s.size - 10)).next() }
     }
 

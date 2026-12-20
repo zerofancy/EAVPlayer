@@ -124,7 +124,7 @@ object EavRemux {
                     val payload = ByteArray(sample.size)
                     raf.seek(sample.offset)
                     raf.readFully(payload)
-                    val framed = SampleFraming.write(sample.trackId, sample.keyframe, payload)
+                    val framed = SampleFraming.write(sample.trackId, sample.keyframe, ptsUs(sample), payload)
                     framed.copyInto(plain, pos)
                     pos += framed.size
                     if (sample.trackId == Mp4Document.VIDEO_TRACK) videoSamples++ else audioSamples++
@@ -150,7 +150,7 @@ object EavRemux {
         )
     }
 
-    private const val SAMPLE_HEADER = 6 // trackId(1) + flags(1) + length(4)
+    private const val SAMPLE_HEADER = 14 // trackId(1) + flags(1) + ptsUs(8) + length(4)
 
     private fun Mp4Track.toTrackMeta(): TrackMeta = TrackMeta(
         trackId = trackId,

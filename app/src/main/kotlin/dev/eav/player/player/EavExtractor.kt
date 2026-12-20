@@ -1,50 +1,237 @@
 package dev.eav.player.player
 
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.SeekPoint
+import androidx.media3.extractor.TrackOutput
 import dev.eav.core.EavConstants
+import dev.eav.core.format.EavHeader
+import dev.eav.core.format.EavReader
+import java.io.EOFException
+import java.io.IOException
 
 /**
- * EAV 自定义 Extractor（M2 实现，当前为结构占位，保证接口签名编译期对齐 Media3）。
+ * EAV 自定义 Extractor（M2 实现）。
  *
- * 设计（详见 docs/EAV-SPEC-v0.md §播放管线）：
- *   DataSource 负责按 chunk 拉密文并解密，向 Extractor 呈现一个“逻辑明文文件”：
- *     [明文头][chunk0 明文][chunk1 明文]…
- *   Extractor 只面对明文：
- *   1. sniff/read 解析头 → 构造各轨道 MediaFormat（csd 来自头里的 track 记录）
- *   2. 输出 SeekMap：用 chunk 表的 startUs 二分，seek 到目标时间 → 定位 chunk
- *   3. 逐 sample 输出（样本在 chunk 明文里按 [trackId|flags|len|payload] 分帧）
+ * 数据来源是 [EavDataSource] 呈现的"逻辑明文文件"，本类只做纯解析：
+ * 1. 读明文头 → 为每轨输出 [Format]（csd 来自 track 记录：Annex-B SPS/PPS、ASC）→ endTracks
+ * 2. 输出 [EavSeekMap]：chunk 表 startUs 二分 → 逻辑字节偏移
+ * 3. 逐样本读 14 字节分帧头 + payload → sampleData/sampleMetadata（pts、关键帧标志）
+ *
+ * seek(position, timeUs)：media3 保证之后的输入从 position（逻辑字节偏移）开始；
+ * 我们的 SeekMap 只返回块首偏移，因此非 0 position 时输入必在某 chunk 首，顺序读即可；
+ * position == 0 表示回到流首，需要重读头。
  */
 class EavExtractor : Extractor {
 
+    private var output: ExtractorOutput? = null
+    private var headerDone = false
+    private var sampleCount = 0
+    private var trackOutputs: Map<Int, TrackOutput> = emptyMap()
+
     override fun sniff(input: ExtractorInput): Boolean = try {
         val magic = ByteArray(4)
-        input.peekFully(magic, 0, magic.size)
+        input.peekFully(magic, 0, magic.size, /* allowEndOfInput = */ false)
         magic.contentEquals(EavConstants.MAGIC)
-    } catch (e: Exception) {
+    } catch (e: EOFException) {
         false
     }
 
     override fun init(output: ExtractorOutput) {
-        TODO("M2: 解析明文头 → trackOutput.format(csd…) → output.endTracks() → output.seekMap(chunk 表)")
+        this.output = output
     }
 
-    override fun seek(positionUs: Long, seekTimeUs: Long) {
-        TODO("M2: 按 startUs 二分定位目标 chunk")
+    override fun seek(position: Long, timeUs: Long) {
+        android.util.Log.i("EavPlayer", "EX seek pos=$position time=$timeUs headerDone=$headerDone")
+        if (position == 0L) headerDone = false // 回到流首 → 重读头
     }
 
-    override fun read(input: ExtractorInput, positionHolder: PositionHolder): Int {
-        TODO("M2: 读样本分帧 → 输出 sampleData/sampleMetadata；到块尾跨块读取；EOF 返回 C.RESULT_END_OF_INPUT")
+    @Throws(IOException::class)
+    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+        val output = this.output ?: throw IOException("init() not called")
+        if (!headerDone) {
+            readHeader(input, output)
+            headerDone = true
+            return Extractor.RESULT_CONTINUE
+        }
+        return readSample(input)
     }
 
-    override fun release() {
-        // M2: 释放缓冲
+    override fun release() = Unit
+
+    // ------------------------------------------------------------------
+
+    private fun readHeader(input: ExtractorInput, output: ExtractorOutput) {
+        val prefix = ByteArray(EavConstants.PREFIX_SIZE)
+        input.readFully(prefix, 0, prefix.size, /* allowEndOfInput = */ false)
+        val p = EavReader.parsePrefix(prefix)
+        if (p.headerSize < EavConstants.PREFIX_SIZE || p.headerSize > MAX_HEADER) {
+            throw IOException("implausible header size ${p.headerSize}")
+        }
+        val rest = ByteArray(p.headerSize - EavConstants.PREFIX_SIZE)
+        input.readFully(rest, 0, rest.size, /* allowEndOfInput = */ false)
+        // 无 MAC 校验：完整性由 EavDataSource 打开文件时负责（它持有 contentKey）
+        val header = try {
+            EavReader.parse(prefix + rest)
+        } catch (e: Exception) {
+            throw IOException("EAV header parse failed: ${e.message}", e)
+        }
+
+        val outputs = HashMap<Int, TrackOutput>(header.tracks.size)
+        var publicId = 0 // 与 Mp4Extractor 对齐：先 audio 后 video 的递增 id
+        for (track in header.tracks.sortedBy { if (it.trackId == VIDEO_TRACK_ID) 1 else 0 }) {
+            val format = buildFormat(track.trackId, header) ?: continue // OTHER 编码不支持，跳过
+            val trackType = if (track.trackId == VIDEO_TRACK_ID) C.TRACK_TYPE_VIDEO else C.TRACK_TYPE_AUDIO
+            // Mp4Extractor 按 trak 顺序（本片 audio 在前）分配 id0,1 —— 保持一致
+            val trackOutput = output.track(publicId++, trackType)
+            trackOutput.format(format)
+            outputs[track.trackId] = trackOutput
+        }
+        if (outputs.isEmpty()) throw IOException("EAV 文件没有可解码的轨道")
+        output.endTracks()
+        val sm = EavSeekMap(header)
+        output.seekMap(sm)
+        trackOutputs = outputs
+        android.util.Log.i(
+            "EavPlayer",
+            "EX header size=${header.headerSize} tracks=${outputs.keys} chunks=${header.chunks.size} dur=${header.totalDurationUs} seek0=${sm.getSeekPoints(0).first.position}",
+        )
+    }
+
+    private fun readSample(input: ExtractorInput): Int {
+        val head = ByteArray(SAMPLE_HEADER_SIZE)
+        try {
+            input.readFully(head, 0, head.size, /* allowEndOfInput = */ false)
+        } catch (e: EOFException) {
+            return Extractor.RESULT_END_OF_INPUT // 干净的流尾
+        }
+        val trackId = head[0].toInt() and 0xff
+        val keyframe = (head[1].toInt() and SampleFramingFlags.KEYFRAME) != 0
+        var ptsUs = 0L
+        for (i in 0 until 8) ptsUs = (ptsUs shl 8) or (head[2 + i].toLong() and 0xff)
+        var length = 0
+        for (i in 0 until 4) length = (length shl 8) or (head[10 + i].toInt() and 0xff)
+        if (length < 0 || length > MAX_SAMPLE) {
+            android.util.Log.e("EavPlayer", "EX BAD sample len=$length head=${head.joinToString(",") { b -> "%02x".format(b) }} inPos=${input.position}")
+            throw IOException("bad sample length $length")
+        }
+
+        val trackOutput = trackOutputs[trackId]
+            ?: throw IOException("sample references unknown track $trackId")
+
+        val payload = ByteArray(length)
+        if (sampleCount < 5) {
+            android.util.Log.i("EavPlayer", "EX sample#$sampleCount track=$trackId pts=$ptsUs len=$length key=$keyframe inPos=${input.position}")
+        }
+        sampleCount++
+        try {
+            input.readFully(payload, 0, length, /* allowEndOfInput = */ false)
+        } catch (e: EOFException) {
+            throw IOException("truncated sample payload (length=$length)", e)
+        }
+        trackOutput.sampleData(ParsableByteArray(payload), payload.size)
+        trackOutput.sampleMetadata(
+            ptsUs,
+            if (keyframe) C.BUFFER_FLAG_KEY_FRAME else 0,
+            length,
+            /* offset = */ 0,
+            /* cryptoData = */ null,
+        )
+        return Extractor.RESULT_CONTINUE
+    }
+
+    private fun buildFormat(trackId: Int, header: EavHeader): Format? {
+        val track = header.tracks.firstOrNull { it.trackId == trackId } ?: return null
+        // 字段尽量与 Mp4Extractor 对齐（对照实验发现的差异：id/container/language 等）
+        val builder = Format.Builder().setLanguage("und")
+        return when {
+            track.trackId == VIDEO_TRACK_ID && track.codec == dev.eav.core.format.Codec.H264 ->
+                builder.setSampleMimeType(MimeTypes.VIDEO_H264)
+                    .setContainerMimeType("video/mp4")
+                    .setWidth(track.width).setHeight(track.height)
+                    .setInitializationData(listOf(track.csd))
+                    .build()
+
+            track.trackId == VIDEO_TRACK_ID && track.codec == dev.eav.core.format.Codec.H265 ->
+                builder.setSampleMimeType(MimeTypes.VIDEO_H265)
+                    .setContainerMimeType("video/mp4")
+                    .setWidth(track.width).setHeight(track.height)
+                    .setInitializationData(listOf(track.csd))
+                    .build()
+
+            track.trackId == AUDIO_TRACK_ID && track.codec == dev.eav.core.format.Codec.AAC ->
+                builder.setSampleMimeType(MimeTypes.AUDIO_AAC)
+                    .setContainerMimeType("video/mp4")
+                    .setSampleRate(track.sampleRate).setChannelCount(track.channels)
+                    .setInitializationData(listOf(track.csd))
+                    .build()
+
+            else -> null
+        }
+    }
+
+    private object SampleFramingFlags {
+        const val KEYFRAME = 1
     }
 
     companion object {
+        const val VIDEO_TRACK_ID = 0
+        const val AUDIO_TRACK_ID = 1
+        private const val SAMPLE_HEADER_SIZE = 14 // trackId(1)+flags(1)+ptsUs(8)+length(4)
+        private const val MAX_HEADER = 64 * 1024 * 1024
+        private const val MAX_SAMPLE = 64 * 1024 * 1024
+
         val FACTORY = ExtractorsFactory { arrayOf(EavExtractor()) }
+    }
+}
+
+/**
+ * chunk 表 SeekMap：timeUs 二分到目标块 → 逻辑字节偏移
+ * （= headerSize + 前面所有块的明文长度之和）。
+ */
+class EavSeekMap(private val header: EavHeader) : SeekMap {
+
+    private val startsUs: LongArray
+    private val startsPos: LongArray
+
+    init {
+        val n = header.chunks.size
+        startsUs = LongArray(n)
+        startsPos = LongArray(n)
+        var pos = header.headerSize.toLong()
+        for (i in 0 until n) {
+            startsUs[i] = header.chunks[i].startUs
+            startsPos[i] = pos
+            pos += header.chunks[i].size - 16L
+        }
+    }
+
+    override fun isSeekable(): Boolean = true
+
+    override fun getDurationUs(): Long = header.totalDurationUs
+
+    override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
+        // 最后一个 startUs <= timeUs 的块（无则块 0）
+        var lo = 0
+        var hi = startsUs.size - 1
+        var ans = 0
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (startsUs[mid] <= timeUs) {
+                ans = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return SeekMap.SeekPoints(SeekPoint(startsUs[ans], startsPos[ans]))
     }
 }

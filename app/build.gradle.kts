@@ -26,6 +26,10 @@ android {
             isMinifyEnabled = false
         }
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true // android.jar 桩返回默认值（Uri 等）
+    }
 }
 
 dependencies {
@@ -43,4 +47,7 @@ dependencies {
     // 播放内核（M2：自定义 EavExtractor 接入）
     implementation("androidx.media3:media3-exoplayer:1.7.1")
     implementation("androidx.media3:media3-ui:1.7.1")
+
+    testImplementation(kotlin("test-junit"))
+    testImplementation("androidx.media3:media3-test-utils:1.7.1")
 }

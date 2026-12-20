@@ -170,21 +170,16 @@ object EavReader {
     }
 
     /**
-     * 解析完整头并用 contentKey 校验 MAC（防篡改）。
-     * @param headerBytes 至少 headerSize 字节；通常由 parsePrefix 先取 headerSize。
+     * 解析完整头（不校验 MAC —— Extractor 路径没有密钥；持有 contentKey 的调用方
+     * 应使用 [parseAndVerify]，DataSource 层在打开文件时完成完整性校验）。
+     * @param headerBytes 至少 headerSize 字节。
      */
-    fun parseAndVerify(headerBytes: ByteArray, contentKey: ByteArray): EavHeader {
+    fun parse(headerBytes: ByteArray): EavHeader {
         val prefix = parsePrefix(headerBytes)
         if (headerBytes.size < prefix.headerSize) {
             throw EavFormatException("header truncated: need ${prefix.headerSize}, got ${headerBytes.size}")
         }
         val macStart = prefix.headerSize - EavConstants.MAC_SIZE
-        val expected = Hpke.hmacSha256(
-            EavConstants.headerMacKey(contentKey, prefix.fileUuid),
-            headerBytes.copyOfRange(0, macStart),
-        )
-        val actual = headerBytes.copyOfRange(macStart, prefix.headerSize)
-        if (!expected.contentEquals(actual)) throw EavFormatException("header MAC mismatch (tampered?)")
 
         val b = ByteBuffer.wrap(headerBytes, EavConstants.PREFIX_SIZE, macStart - EavConstants.PREFIX_SIZE).order(BIG_ENDIAN)
         val tracks = ArrayList<TrackMeta>(prefix.trackCount)
@@ -216,6 +211,25 @@ object EavReader {
         return EavHeader(prefix.flags, prefix.fileUuid, prefix.chunkSalt, prefix.totalDurationUs, tracks, chunks, prefix.headerSize)
     }
 
+    /**
+     * 解析完整头并用 contentKey 校验 MAC（防篡改）。
+     * @param headerBytes 至少 headerSize 字节；通常由 parsePrefix 先取 headerSize。
+     */
+    fun parseAndVerify(headerBytes: ByteArray, contentKey: ByteArray): EavHeader {
+        val prefix = parsePrefix(headerBytes)
+        if (headerBytes.size < prefix.headerSize) {
+            throw EavFormatException("header truncated: need ${prefix.headerSize}, got ${headerBytes.size}")
+        }
+        val macStart = prefix.headerSize - EavConstants.MAC_SIZE
+        val expected = Hpke.hmacSha256(
+            EavConstants.headerMacKey(contentKey, prefix.fileUuid),
+            headerBytes.copyOfRange(0, macStart),
+        )
+        val actual = headerBytes.copyOfRange(macStart, prefix.headerSize)
+        if (!expected.contentEquals(actual)) throw EavFormatException("header MAC mismatch (tampered?)")
+        return parse(headerBytes)
+    }
+
     /** 整文件模式：解密全部 chunk（缓存回放、测试）。chunk 偏移按 Int 索引，文件上限 2GiB。 */
     fun decryptAll(header: EavHeader, contentKey: ByteArray, fileBytes: ByteArray): List<ByteArray> {
         val cipher = ChunkCipher(contentKey, header.fileUuid, header.chunkSalt)
@@ -232,20 +246,30 @@ object EavReader {
 // sample 分帧（chunk 明文内的样本序列）
 // ----------------------------------------------------------------------
 
-data class Sample(val trackId: Int, val keyframe: Boolean, val payload: ByteArray)
+data class Sample(
+    val trackId: Int,
+    val keyframe: Boolean,
+    val ptsUs: Long,
+    val payload: ByteArray,
+)
 
 object SampleFraming {
     const val KEYFRAME_FLAG = 1
-    private const val HEADER_SIZE = 6 // trackId(1) + flags(1) + length(4)
+    private const val HEADER_SIZE = 14 // trackId(1) + flags(1) + ptsUs(8) + length(4)
 
-    /** 单个样本 = trackId(1) || flags(1) || length(4, 大端) || payload */
-    fun write(trackId: Int, keyframe: Boolean, payload: ByteArray): ByteArray {
+    /** 单个样本 = trackId(1) || flags(1) || ptsUs(8, 有符号大端) || length(4, 大端) || payload */
+    fun write(trackId: Int, keyframe: Boolean, ptsUs: Long, payload: ByteArray): ByteArray {
         val out = ByteArray(HEADER_SIZE + payload.size)
         out[0] = trackId.toByte()
         out[1] = (if (keyframe) KEYFRAME_FLAG else 0).toByte()
+        var t = ptsUs
+        for (i in 9 downTo 2) {
+            out[i] = (t and 0xff).toByte()
+            t = t ushr 8
+        }
         var len = payload.size
-        for (i in 3 downTo 0) {
-            out[2 + i] = (len and 0xff).toByte()
+        for (i in 13 downTo 10) {
+            out[i] = (len and 0xff).toByte()
             len = len ushr 8
         }
         payload.copyInto(out, HEADER_SIZE)
@@ -262,13 +286,15 @@ object SampleFraming {
             if (pos + HEADER_SIZE > data.size) throw EavFormatException("truncated sample framing at $pos")
             val trackId = data[pos].toInt() and 0xff
             val flags = data[pos + 1].toInt() and 0xff
+            var ptsUs = 0L
+            for (i in 0 until 8) ptsUs = (ptsUs shl 8) or (data[pos + 2 + i].toLong() and 0xff)
             var len = 0
-            for (i in 0 until 4) len = (len shl 8) or (data[pos + 2 + i].toInt() and 0xff)
+            for (i in 0 until 4) len = (len shl 8) or (data[pos + 10 + i].toInt() and 0xff)
             pos += HEADER_SIZE
             if (len < 0 || pos + len > data.size) throw EavFormatException("bad sample length $len at $pos")
             val payload = data.copyOfRange(pos, pos + len)
             pos += len
-            return Sample(trackId, flags and KEYFRAME_FLAG != 0, payload)
+            return Sample(trackId, flags and KEYFRAME_FLAG != 0, ptsUs, payload)
         }
     }
 }

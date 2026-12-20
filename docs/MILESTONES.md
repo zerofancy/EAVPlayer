@@ -112,17 +112,53 @@
 
 ---
 
-## ⬜ M2 — 本地文件播放（第一个"动起来"里程碑）
+## 🚧 M2 — 本地文件播放（第一个"动起来"里程碑）
 
 **目标**：Android 上播一个 `.eav` 文件，音画同步、可拖动。
 
-- [ ] `EavDataSource`：把密文文件呈现为"逻辑明文文件"（头‖块0明文‖块1明文…，映射 = offset − headerSize − index×16）
-- [ ] `EavExtractor` 实现：
-  - `init`：解析头 → 各轨 `MediaFormat`（csd 来自 track 记录）→ `trackOutput.format` → `endTracks`
-  - `SeekMap`：chunk 表 `startUs` 二分 → 逻辑偏移
-  - `read`：样本分帧 → `sampleData/sampleMetadata`（flags 带 keyframe）
-- [ ] 测试手段：先把 `.eav` 推到设备，`ProgressiveMediaSource.Factory(DataSource.Factory, EavExtractor.FACTORY)` 起播
-- [ ] 处理边界：文件尾 chunk 跨块读取、seek 到非关键帧向前回退到前一个 IDR
+- [x] **格式前置变更**：样本分帧 6B → 14B（加入 ptsUs）——Extractor 需逐样本时间戳，
+  块内时间无法从 startUs 可靠插值（VFR/丢帧）；已同步 SPEC §2.2 与全部测试
+- [x] `EavDataSource`：把密文文件呈现为"逻辑明文文件"（header ‖ chunk 明文…，
+  明文长度 = 密文 size − 16），打开时用 contentKey 校验头部 MAC，单块内存缓存，
+  二分定位 + 跨块拼接；M3 换 HttpChunkSource 实现同一 `DataSource` 接口即可
+- [x] `EavExtractor` 实现：
+  - 读头 → 各轨 `Format`（`setInitializationData`：Annex-B SPS/PPS、ASC）→ `endTracks`
+  - `EavSeekMap`：chunk 表 `startUs` 二分 → 逻辑字节偏移（`SeekPoint(timeUs, position)`）
+  - 逐样本：14B 分帧 → `sampleData`/`sampleMetadata`（pts + KEY_FRAME 标志）
+  - `seek(position, timeUs)`：position==0 重读头；否则输入必在块首，顺序读续上
+- [x] `PlayerActivity`（media3 `ProgressiveMediaSource.Factory` + `PlayerView`）+
+      MainActivity「播放本地 EAV」入口（`.key` sidecar 提供 content key）
+- [x] JVM 单测 8 个（`EavDataSourceTest` 4 + `EavExtractorTest` 4）：
+  逻辑流逐字节、跨块小缓冲读、seek 切片、错钥拒绝、截断容错、
+  Format/csd、样本顺序/pts/关键帧、seekMap 时间→偏移、seek 后不重读头、sniff 拒绝
+- [x] 真机/模拟器播放验证环境：无头模拟器（AVD eavtest，TCG/swiftshader）+ adb 自动化驱动
+- [ ] **播放卡死问题（进行中，根因链已定位到最后一环）**：
+
+  **已确认正常**：数据层逐字节正确（JVM 测试 + 与 Mp4Extractor 样本时间戳/大小完全一致）；
+  设备上：头解析 ✓、时长 44:16 ✓、双轨选中 ✓、已缓冲 53 秒 ✓、音视频解码器均创建 ✓、
+  surface 绑定 ✓、doSomeWork 调度正常 ✓、加载控制正常 ✓。
+  （注：诊断中曾把 `bufferedPosition` 毫秒误读为微秒，走了不少弯路。）
+
+  **卡死根因链（逐级反射调用确认）**：
+  ```
+  state 永远 BUFFERING
+    ← MediaCodecVideoRenderer.isReady()=false
+    ← VideoFrameReleaseControl.isReady(true)=false   ← 等 firstFrameState=FIRST_FRAME_RENDERED
+    ← 首帧从未渲染
+    ← hasOutputBuffer=false（codec 无输出）
+    ← feedInputBuffer()=false
+    ← AsynchronousMediaCodecAdapter.dequeueInputBufferIndex()=-1   ← 没有可用输入缓冲！
+    ← codec（c2.goldfish.h264）已 configure+surface+建池，但异步缓冲回调链停摆
+       （启动时出现过一次 "Ignoring stale input buffer done callback ... flush"）
+  ```
+  音频渲染器全链正常（inputFmt=audio/mp4a-latm、isReady=true），只有视频卡在喂入。
+
+  **与 MP4 对照组的剩余差异**（下一步排查方向）：
+  1. Format 修饰字段：frameRate=23.976 vs -1、colorInfo 缺失、bitrate/id/container（已部分补齐）
+  2. 启动时序中的 disable/flush（异步 adapter 在 flush 后缓冲回调未恢复？）
+  3. **下一步：对 MP4 对照组跑同一组 feedInputBuffer/codec 状态探针，二分出差异点**
+
+  诊断探针代码暂留在 `PlayerActivity`（log tag `EavPlayer`，M2 完成后移除）。
 
 **验收**：M1c 的样例视频在真机/模拟器上播放、拖动、音画同步正常。
 

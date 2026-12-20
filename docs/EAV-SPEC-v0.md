@@ -130,7 +130,10 @@ ciphertext = AES-256-GCM(Kc, nonce, aad, plaintext)  // 输出 = 密文 ‖ tag(
 ### 2.2 chunk 明文内的样本分帧（媒体文件）
 
 ```
-样本 = trackId(1) ‖ flags(1, bit0=keyframe) ‖ length(4, 大端) ‖ payload(length)
+样本 = trackId(1) || flags(1, bit0=keyframe) || ptsUs(8, 有符号大端) || length(4, 大端) || payload(length)
+
+ptsUs 为样本展示时间（微秒，绝对值）：Extractor 需逐样本时间戳，块内时间无法从 startUs
+可靠插值（VFR/丢帧会漂），故直接入帧。（v0 变更：早期 6 字节分帧已废弃，14 字节为准）
 chunk 明文 = 样本 ‖ 样本 ‖ …（按存储序，块首样本为视频关键帧）
 ```
 

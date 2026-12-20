@@ -1,6 +1,7 @@
 package dev.eav.player.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
 import android.util.TypedValue
@@ -31,6 +32,7 @@ class MainActivity : Activity() {
 
     private lateinit var serverInput: EditText
     private lateinit var passwordInput: EditText
+    private lateinit var pathInput: EditText
     private lateinit var statusView: TextView
     private lateinit var logView: TextView
 
@@ -42,6 +44,13 @@ class MainActivity : Activity() {
         keyManager = DeviceKeyManager(this)
         buildUi()
         log("就绪。默认走公网映射 https://eavplayer.ntutn.top/，局域网可用 http://192.168.5.42:39571")
+        // 支持 adb 直启播放：am start -n dev.eav.player/.ui.MainActivity --es eav_path <path>
+        intent.getStringExtra("eav_path")?.let {
+            startActivity(
+                Intent(this, dev.eav.player.player.PlayerActivity::class.java)
+                    .putExtra(dev.eav.player.player.PlayerActivity.EXTRA_PATH, it),
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -78,6 +87,14 @@ class MainActivity : Activity() {
         root.addView(button("3. 刷新媒体库") { doRefreshLibrary() })
         root.addView(button("4. 拉取第一条并解密验证") { doVerifyFirstItem() })
 
+        pathInput = EditText(this).apply {
+            hint = "本地 .eav 文件路径"
+            setText("/data/data/dev.eav.player/files/eav-sample.eav")
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        root.addView(pathInput)
+        root.addView(button("5. 播放本地 EAV 文件（M2）") { doPlayLocal() })
+
         statusView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(8), 0, dp(4))
@@ -88,13 +105,13 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = android.graphics.Typeface.MONOSPACE
         }
-        val scroll = ScrollView(this).apply { addView(logView) }
         root.addView(
-            scroll,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+            logView,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
         )
 
-        setContentView(root)
+        // 整页可滚动（按钮多时底部控件不至于够不着）
+        setContentView(ScrollView(this).apply { addView(root) })
     }
 
     private fun button(label: String, onClick: () -> Unit): Button =
@@ -170,6 +187,14 @@ class MainActivity : Activity() {
                 log("获取媒体库失败: $e")
             }
         }
+    }
+
+    private fun doPlayLocal() {
+        val path = pathInput.text.toString().trim()
+        startActivity(
+            Intent(this, dev.eav.player.player.PlayerActivity::class.java)
+                .putExtra(dev.eav.player.player.PlayerActivity.EXTRA_PATH, path),
+        )
     }
 
     private fun doVerifyFirstItem() {
