@@ -9,7 +9,6 @@ import dev.eav.core.crypto.ChunkCipher
 import dev.eav.core.format.EavReader
 import dev.eav.core.format.SampleFraming
 import dev.eav.core.hexToBytes
-import java.io.File
 import java.io.RandomAccessFile
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -22,8 +21,8 @@ import org.junit.Assume.assumeTrue
  */
 class ExoPlayerFlowSimulationTest {
 
-    private val eav = File("/tmp/eav-m1c/full.eav")
-    private val keyFile = File("/tmp/eav-m1c/full.eav.key")
+    private val eav = RealTestMedia.eav
+    private val keyFile = RealTestMedia.keyFile
 
     private data class Sample(val trackId: Int, val keyframe: Boolean, val ptsUs: Long, val size: Int)
 

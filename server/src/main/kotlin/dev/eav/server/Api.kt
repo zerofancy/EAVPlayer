@@ -2,8 +2,9 @@ package dev.eav.server
 
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.Application
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.content.PartData
+import io.ktor.server.application.Application
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
@@ -15,9 +16,14 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.toByteArray
+import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
+import java.io.RandomAccessFile
 import java.util.Base64
 
 @Serializable data class LoginRequest(val password: String)
@@ -25,7 +31,7 @@ import java.util.Base64
 @Serializable data class PubkeyRequest(val publicKey: String) // base64(X25519 raw 32B)
 @Serializable data class PubkeyResponse(val publicKey: String)
 @Serializable data class KeyResponse(val envelope: String)    // base64(enc(32) || ct(48))
-@Serializable data class LibraryResponse(val items: List<MediaEntry>)
+@Serializable data class LibraryResponse(val items: List<MediaItemDto>)
 
 private val HOME_HTML = """
 <!doctype html>
@@ -88,7 +94,7 @@ fun Application.apiRouting(service: MediaService) = routing {
 
         get("/library") {
             service.requireAuth(call.request.headers["Authorization"])
-            call.respond(LibraryResponse(service.library()))
+            call.respond(LibraryResponse(service.library().map { it.toPublicDto() }))
         }
 
         post("/ingest") {
@@ -112,7 +118,7 @@ fun Application.apiRouting(service: MediaService) = routing {
                 part.release()
             }
             val bytes = payload ?: throw BadRequestException("missing file part")
-            call.respond(HttpStatusCode.Created, service.ingestBlob(title, kind, bytes))
+            call.respond(HttpStatusCode.Created, service.ingestBlob(title, kind, bytes).toPublicDto())
         }
 
         get("/files/{id}/header") {
@@ -137,7 +143,34 @@ fun Application.apiRouting(service: MediaService) = routing {
             val slice = service.readData(id, call.request.headers["Range"])
             call.response.header("Accept-Ranges", "bytes")
             slice.contentRange?.let { call.response.header("Content-Range", it) }
-            call.respondBytes(slice.bytes, ContentType.parse("application/octet-stream"), slice.status)
+            call.respond(FileSliceContent(slice))
+        }
+    }
+}
+
+private const val STREAM_BUFFER_SIZE = 64 * 1024
+
+/** 按固定 64 KiB 缓冲流式写出文件片段，避免大文件或大 Range 导致服务端内存暴涨。 */
+private class FileSliceContent(private val slice: MediaService.DataSlice) : OutgoingContent.WriteChannelContent() {
+    override val contentType: ContentType = ContentType.Application.OctetStream
+    override val status: HttpStatusCode = slice.status
+    override val contentLength: Long = slice.length
+
+    override suspend fun writeTo(channel: ByteWriteChannel) {
+        if (slice.length <= 0L) return
+        withContext(Dispatchers.IO) {
+            RandomAccessFile(slice.file, "r").use { raf ->
+                raf.seek(slice.start)
+                val buf = ByteArray(STREAM_BUFFER_SIZE)
+                var remaining = slice.length
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = raf.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    channel.writeFully(buf, 0, n)
+                    remaining -= n
+                }
+            }
         }
     }
 }

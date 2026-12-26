@@ -6,7 +6,6 @@ import android.security.keystore.KeyProperties
 import dev.eav.core.crypto.Hpke
 import java.io.File
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
@@ -68,10 +67,13 @@ class DeviceKeyManager(context: Context) {
                 cipher.doFinal(ct)
             } else {
                 val fresh = Hpke.generateX25519KeyPair().first
-                val nonce = ByteArray(12).also { SecureRandom().nextBytes(it) }
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, wrappingKey(), GCMParameterSpec(128, nonce))
-                skFile.writeBytes(nonce + cipher.doFinal(fresh))
+                // AndroidKeyStore 默认开启 randomizedEncryptionRequired，加密必须由 Keystore 自动生成 IV
+                cipher.init(Cipher.ENCRYPT_MODE, wrappingKey())
+                val ct = cipher.doFinal(fresh)
+                val nonce = cipher.iv
+                require(nonce != null && nonce.size == 12) { "unexpected Keystore GCM IV length: ${nonce?.size}" }
+                skFile.writeBytes(nonce + ct)
                 fresh
             }
             cachedSk = sk
@@ -89,6 +91,7 @@ class DeviceKeyManager(context: Context) {
                 WRAP_ALIAS,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
+                .setKeySize(256)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .build(),

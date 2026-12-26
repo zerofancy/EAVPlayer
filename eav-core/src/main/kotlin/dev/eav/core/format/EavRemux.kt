@@ -25,8 +25,10 @@ data class RemuxStats(
 /**
  * MP4 → EAV remux（M1c）：不重编码，只重新封装。
  *
- * - 样本按文件偏移（存储/解码交错序）合并双轨；
- * - 遇到视频同步样本（stss）即开启新 chunk —— 每块以 IDR 起始，可独立解码（拖动 = 跳块）；
+ * - 按视频同步样本（stss）将视频轨切为 GOP 块 —— 每块以 IDR 起始，可独立解码（拖动 = 跳块）；
+ * - 音频轨按时间戳归入对应视频 GOP 时间窗 `[chunkStartUs[i], chunkStartUs[i+1])`，
+ *   避免源 MP4 `mdat` 音画非紧交错（例如音频集中写在文件前部）导致拖动时音画脱节与跨大量块扫描；
+ * - 块内以视频 IDR 首帧起始，其余双轨样本按 `dtsUs` 稳定归并（严格保持单轨解码序与 B 帧依赖）；
  * - chunk 明文 = 样本分帧序列 [trackId|flags|ptsUs|len|payload]；视频 payload 从 AVCC
  *   （长度前缀）转为 Annex-B（起始码分隔）后入库，与 csd 形态一致，解码器可直接消费；
  * - 逐 chunk AES-256-GCM 加密，头部含轨信息（csd：Annex-B SPS/PPS、AudioSpecificConfig）与 chunk 表。
@@ -56,33 +58,73 @@ object EavRemux {
     ): RemuxStats {
         require(fileUuid.size == 16) { "file uuid must be 16 bytes" }
 
-        // ---- 1. 双轨按存储偏移合并（交错解码序）----
-        val ordered: List<Mp4Sample> = doc.tracks
-            .flatMap { it.samples }
-            .sortedBy { it.offset }
-
-        // ---- 2. 按视频关键帧分 chunk（新块以 IDR 起始）----
         val timescaleByTrack = doc.tracks.associate { it.trackId to it.timescale }
         fun ptsUs(sample: Mp4Sample): Long {
             val ts = timescaleByTrack[sample.trackId] ?: 1
             return if (ts > 0) sample.pts * 1_000_000L / ts else 0L
         }
+        fun dtsUs(sample: Mp4Sample): Long {
+            val ts = timescaleByTrack[sample.trackId] ?: 1
+            return if (ts > 0) sample.dts * 1_000_000L / ts else 0L
+        }
+
+        // ---- 1 & 2. 按视频关键帧切 GOP，并按时间窗对齐归入音频样本 ----
+        val videoTrack = doc.video
+        val audioTrack = doc.audio
         val groups = ArrayList<MutableList<Mp4Sample>>()
-        var current = ArrayList<Mp4Sample>()
-        var videoSamplesSeen = 0
-        for (sample in ordered) {
-            if (sample.trackId == Mp4Document.VIDEO_TRACK && sample.keyframe && videoSamplesSeen > 0) {
-                if (current.isNotEmpty()) {
-                    groups.add(current)
+
+        if (videoTrack != null && videoTrack.samples.isNotEmpty()) {
+            val videoGroups = ArrayList<ArrayList<Mp4Sample>>()
+            var current = ArrayList<Mp4Sample>()
+            for (sample in videoTrack.samples) {
+                if (sample.keyframe && current.isNotEmpty()) {
+                    videoGroups.add(current)
                     current = ArrayList()
                 }
+                current.add(sample)
             }
-            current.add(sample)
-            if (sample.trackId == Mp4Document.VIDEO_TRACK) videoSamplesSeen++
+            if (current.isNotEmpty()) videoGroups.add(current)
+
+            val videoGroupStarts = LongArray(videoGroups.size) { i ->
+                videoGroups[i].minOf { ptsUs(it) }
+            }
+            val audioGroups = Array(videoGroups.size) { ArrayList<Mp4Sample>() }
+            if (audioTrack != null && audioTrack.samples.isNotEmpty()) {
+                var g = 0
+                for (a in audioTrack.samples) {
+                    val aPts = ptsUs(a)
+                    while (g + 1 < videoGroups.size && aPts >= videoGroupStarts[g + 1]) {
+                        g++
+                    }
+                    audioGroups[g].add(a)
+                }
+            }
+
+            // 块内合并：首样本固定为视频首帧（块 1..n 必为 IDR），其余样本按 dtsUs 稳定归并
+            for (i in videoGroups.indices) {
+                val vg = videoGroups[i]
+                val ag = audioGroups[i]
+                val merged = ArrayList<Mp4Sample>(vg.size + ag.size)
+                merged.add(vg[0])
+                var vi = 1
+                var ai = 0
+                while (vi < vg.size && ai < ag.size) {
+                    if (dtsUs(vg[vi]) <= dtsUs(ag[ai])) {
+                        merged.add(vg[vi++])
+                    } else {
+                        merged.add(ag[ai++])
+                    }
+                }
+                while (vi < vg.size) merged.add(vg[vi++])
+                while (ai < ag.size) merged.add(ag[ai++])
+                groups.add(merged)
+            }
+        } else if (audioTrack != null && audioTrack.samples.isNotEmpty()) {
+            groups.add(ArrayList(audioTrack.samples))
         }
-        if (current.isNotEmpty()) groups.add(current)
+
         if (groups.isEmpty()) throw EavFormatException("mp4 没有可封装的样本")
-        // 每块起始展示时间 = 块内最小 pts（用于 seek 二分）
+        // 每块起始展示时间 = 块内最小 pts（音频已按 >= videoGroupStarts[i] 归桶，块 1..n 保持单调）
         val chunkStarts = groups.map { group -> group.minOf { ptsUs(it) } }
 
         // ---- 3. 各 chunk 明文大小（分帧 14B 头 + 载荷）----

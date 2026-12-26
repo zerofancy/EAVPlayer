@@ -12,27 +12,28 @@ import dev.eav.core.format.EavHeader
 import dev.eav.core.format.EavReader
 import java.io.File
 import java.io.IOException
-import java.io.RandomAccessFile
 
 /**
- * 把 .eav 密文文件呈现为"逻辑明文文件"：
+ * 把任意 [ChunkSource]（本地文件或 HTTP Range 流式源）呈现为"逻辑明文文件"：
  *
  * ```
  * 逻辑视图: [明文头 headerSize][chunk0 明文][chunk1 明文]…
- * 磁盘实际: [明文头 + MAC][chunk0 密文‖tag][chunk1 密文‖tag]…
+ * 底层实际: [明文头 + MAC][chunk0 密文‖tag][chunk1 密文‖tag]…
  * ```
  *
- * 每个 chunk 明文长度 = 密文 size − 16（GCM tag），映射确定；Extractor 面对普通明文流，
- * 解密、chunk 定位与头部 MAC 完整性校验全部藏在这一层（M2 本地文件；M3 换 HttpChunkSource 实现同接口）。
+ * 每个 chunk 明文长度 = 密文 size − 16（GCM tag），映射确定；[EavExtractor] 面对普通明文流，
+ * 解密、chunk 定位、头部 MAC 完整性校验与缓存损坏自愈重试全部藏在这一层。
  *
- * 单块内存缓存：顺序读命中当前块，跨块时解密下一块。
+ * 单块明文内存缓存：顺序读命中当前块，跨块时解密下一块。
  */
 class EavDataSource(
-    private val file: File,
+    private val source: ChunkSource,
     private val contentKey: ByteArray,
 ) : DataSource {
 
-    private var raf: RandomAccessFile? = null
+    /** 便捷构造：直接读取本地 `.eav` 文件（兼容 M2 与既有测试）。 */
+    constructor(file: File, contentKey: ByteArray) : this(FileChunkSource(file), contentKey)
+
     private var header: EavHeader? = null
     private var headerBytes: ByteArray = ByteArray(0)
     private var chunkStart: LongArray = LongArray(0) // 每块的逻辑起始偏移
@@ -47,35 +48,18 @@ class EavDataSource(
     @Throws(IOException::class)
     override fun open(dataSpec: DataSpec): Long {
         close()
-        if (!file.exists()) throw IOException("eav file not found: $file")
-        val reader = RandomAccessFile(file, "r")
-        raf = reader
+        source.open()
         try {
-            // 读头并在本层完成 MAC 完整性校验（持有 contentKey 的一方负责）
-            reader.seek(0)
-            val prefix = ByteArray(EavConstants.PREFIX_SIZE)
-            reader.readFully(prefix)
-            val p = EavReader.parsePrefix(prefix)
-            if (p.headerSize < EavConstants.PREFIX_SIZE || p.headerSize > MAX_HEADER) {
-                throw IOException("implausible header size ${p.headerSize}")
-            }
-            val all = ByteArray(p.headerSize)
-            reader.seek(0)
-            reader.readFully(all)
-            val header = try {
-                EavReader.parseAndVerify(all, contentKey)
-            } catch (e: EavFormatException) {
-                throw IOException("EAV header verification failed: ${e.message}", e)
-            }
-            this.header = header
+            val (all, parsedHeader) = loadAndVerifyHeader()
+            this.header = parsedHeader
             this.headerBytes = all
 
             // 逻辑偏移表：header ‖ (chunk_i 密文 size − 16)
-            val starts = LongArray(header.chunks.size)
-            var pos = header.headerSize.toLong()
-            for (i in header.chunks.indices) {
+            val starts = LongArray(parsedHeader.chunks.size)
+            var pos = parsedHeader.headerSize.toLong()
+            for (i in parsedHeader.chunks.indices) {
                 starts[i] = pos
-                pos += header.chunks[i].size - 16L
+                pos += parsedHeader.chunks[i].size - 16L
             }
             chunkStart = starts
             totalLength = pos
@@ -123,12 +107,11 @@ class EavDataSource(
         return written
     }
 
-    override fun getUri(): Uri = Uri.fromFile(file)
+    override fun getUri(): Uri = source.uri
 
     @Throws(IOException::class)
     override fun close() {
-        raf?.close()
-        raf = null
+        source.close()
         header = null
         headerBytes = ByteArray(0)
         chunkStart = LongArray(0)
@@ -139,6 +122,30 @@ class EavDataSource(
     }
 
     // ------------------------------------------------------------------
+
+    @Throws(IOException::class)
+    private fun loadAndVerifyHeader(): Pair<ByteArray, EavHeader> {
+        var retried = false
+        while (true) {
+            val all = source.readHeaderBytes()
+            if (all.size < EavConstants.PREFIX_SIZE || all.size > MAX_HEADER) {
+                if (!retried && source.onHeaderCorrupted()) {
+                    retried = true
+                    continue
+                }
+                throw IOException("implausible header size ${all.size}")
+            }
+            try {
+                return all to EavReader.parseAndVerify(all, contentKey)
+            } catch (e: EavFormatException) {
+                if (!retried && source.onHeaderCorrupted()) {
+                    retried = true
+                    continue
+                }
+                throw IOException("EAV header verification failed: ${e.message}", e)
+            }
+        }
+    }
 
     /** 二分：最后一个 chunkStart <= pos 的块。 */
     private fun findChunk(pos: Long): Int {
@@ -157,21 +164,26 @@ class EavDataSource(
         return ans
     }
 
+    @Throws(IOException::class)
     private fun plaintextOf(index: Int, header: EavHeader): ByteArray {
         cachedPlaintext?.let { if (cachedIndex == index) return it }
-        val reader = raf ?: throw IOException("closed")
-        val entry = header.chunks[index]
-        val cipherBytes = ByteArray(entry.size)
-        reader.seek(entry.offset)
-        reader.readFully(cipherBytes)
-        val plain = try {
-            ChunkCipher(contentKey, header.fileUuid, header.chunkSalt).open(index, cipherBytes)
-        } catch (e: Exception) {
-            throw IOException("chunk $index decrypt failed (corrupted?)", e)
+        val cipher = ChunkCipher(contentKey, header.fileUuid, header.chunkSalt)
+        var retried = false
+        while (true) {
+            val cipherBytes = source.readChunkCiphertext(header, index)
+            try {
+                val plain = cipher.open(index, cipherBytes)
+                cachedIndex = index
+                cachedPlaintext = plain
+                return plain
+            } catch (e: Exception) {
+                if (!retried && source.onChunkCorrupted(index)) {
+                    retried = true
+                    continue
+                }
+                throw IOException("chunk $index decrypt failed (corrupted?)", e)
+            }
         }
-        cachedIndex = index
-        cachedPlaintext = plain
-        return plain
     }
 
     companion object {

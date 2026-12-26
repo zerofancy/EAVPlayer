@@ -179,8 +179,10 @@ class UploadFlowTest {
         // ---- 4. complete → 入库 ----
         resp = client.post("/api/uploads/$uploadId/complete") { header(HttpHeaders.Authorization, auth) }
         assertEquals(HttpStatusCode.OK, resp.status)
-        val mediaId = field(resp.bodyAsText(), "id")
-        assertEquals(payloadSize, longField(resp.bodyAsText(), "payloadSize"))
+        val completeText = resp.bodyAsText()
+        assertEquals(false, completeText.contains("wrappedKey"), "complete 响应不应暴露 wrappedKey")
+        val mediaId = field(completeText, "id")
+        assertEquals(payloadSize, longField(completeText, "payloadSize"))
 
         // 幂等：再次 complete 返回同一媒体
         resp = client.post("/api/uploads/$uploadId/complete") { header(HttpHeaders.Authorization, auth) }

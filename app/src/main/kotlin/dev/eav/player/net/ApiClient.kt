@@ -3,6 +3,7 @@ package dev.eav.player.net
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -18,6 +19,8 @@ import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.io.Closeable
+import java.io.IOException
 import java.util.Base64
 
 @Serializable data class LoginRequest(val password: String)
@@ -53,16 +56,30 @@ data class UploadStatusResponse(
 
 /**
  * 与 Ktor 服务端同构的 HTTP 客户端（CIO 引擎）。
- * M3 将在 [readData] 基础上增加流式/Range 读取接口供播放器 DataSource 使用。
+ * 支持认证、公钥注册、媒体库查询、断点续传上传以及 M3 按 chunk 边界的 HTTP Range 拉取。
  */
-class ApiClient(baseUrl: String) {
+class ApiClient internal constructor(
+    baseUrl: String,
+    private val http: HttpClient,
+) : Closeable {
 
     private val baseUrl = baseUrl.trimEnd('/')
-    private val json = Json { ignoreUnknownKeys = true }
 
-    private val http = HttpClient(CIO) {
-        install(ContentNegotiation) { json(json) }
-        expectSuccess = false
+    constructor(baseUrl: String) : this(
+        baseUrl = baseUrl,
+        http = HttpClient(CIO) {
+            install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+            install(HttpTimeout) {
+                connectTimeoutMillis = 10_000L
+                socketTimeoutMillis = 30_000L
+                requestTimeoutMillis = 60_000L
+            }
+            expectSuccess = false
+        },
+    )
+
+    override fun close() {
+        http.close()
     }
 
     suspend fun login(password: String): String {
@@ -70,7 +87,7 @@ class ApiClient(baseUrl: String) {
             contentType(ContentType.Application.Json)
             setBody(LoginRequest(password))
         }
-        if (resp.status != HttpStatusCode.OK) error("login failed: HTTP ${resp.status}")
+        if (resp.status != HttpStatusCode.OK) fail("login", resp)
         return resp.body<LoginResponse>().token
     }
 
@@ -80,14 +97,14 @@ class ApiClient(baseUrl: String) {
             contentType(ContentType.Application.Json)
             setBody(PubkeyRequest(Base64.getEncoder().encodeToString(publicKeyRaw)))
         }
-        if (resp.status != HttpStatusCode.OK) error("register pubkey failed: HTTP ${resp.status}")
+        if (resp.status != HttpStatusCode.OK) fail("register pubkey", resp)
     }
 
     suspend fun library(token: String): List<MediaItem> {
         val resp: HttpResponse = http.get("$baseUrl/api/library") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }
-        if (resp.status != HttpStatusCode.OK) error("library failed: HTTP ${resp.status}")
+        if (resp.status != HttpStatusCode.OK) fail("library", resp)
         return resp.body<LibraryResponse>().items
     }
 
@@ -95,7 +112,7 @@ class ApiClient(baseUrl: String) {
         val resp: HttpResponse = http.get("$baseUrl/api/files/$id/header") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }
-        if (resp.status != HttpStatusCode.OK) error("header failed: HTTP ${resp.status}")
+        if (resp.status != HttpStatusCode.OK) fail("header", resp)
         return resp.body<ByteArray>()
     }
 
@@ -103,7 +120,7 @@ class ApiClient(baseUrl: String) {
         val resp: HttpResponse = http.get("$baseUrl/api/files/$id/key") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }
-        if (resp.status != HttpStatusCode.OK) error("key failed: HTTP ${resp.status}")
+        if (resp.status != HttpStatusCode.OK) fail("key", resp)
         return Base64.getDecoder().decode(resp.body<KeyResponse>().envelope)
     }
 
@@ -111,8 +128,40 @@ class ApiClient(baseUrl: String) {
         val resp: HttpResponse = http.get("$baseUrl/api/files/$id/data") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }
-        if (resp.status != HttpStatusCode.OK) error("data failed: HTTP ${resp.status}")
+        if (resp.status != HttpStatusCode.OK) fail("data", resp)
         return resp.body<ByteArray>()
+    }
+
+    private suspend fun fail(action: String, resp: HttpResponse): Nothing {
+        val detail = runCatching { resp.bodyAsText().trim() }.getOrDefault("")
+        val suffix = if (detail.isNotEmpty()) " ($detail)" else ""
+        error("$action failed: HTTP ${resp.status}$suffix")
+    }
+
+    /**
+     * 按闭区间 `[start, endInclusive]` 发送 HTTP Range 请求读取密文切片（M3 流式播放用）。
+     * 期望服务端返回 206 Partial Content 且字节数与请求区间严格一致。
+     */
+    suspend fun readDataRange(
+        token: String,
+        id: String,
+        start: Long,
+        endInclusive: Long,
+    ): ByteArray {
+        require(start >= 0L && endInclusive >= start) { "invalid range [$start, $endInclusive]" }
+        val expectedLen = (endInclusive - start + 1L).toInt()
+        val resp: HttpResponse = http.get("$baseUrl/api/files/$id/data") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header(HttpHeaders.Range, "bytes=$start-$endInclusive")
+        }
+        if (resp.status != HttpStatusCode.PartialContent && resp.status != HttpStatusCode.OK) {
+            throw IOException("range [$start-$endInclusive] failed: HTTP ${resp.status}")
+        }
+        val bytes = resp.body<ByteArray>()
+        if (bytes.size != expectedLen) {
+            throw IOException("range [$start-$endInclusive] length mismatch: expected $expectedLen, got ${bytes.size}")
+        }
+        return bytes
     }
 
     /**

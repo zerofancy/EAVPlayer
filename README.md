@@ -58,8 +58,8 @@ Android 端主界面是一个开发控制台：登录 → 生成/注册设备公
 - [x] **M1d** Android 骨架：设备密钥管理（Keystore 信封）/ API 客户端 / 全链路验证控制台（播放器为占位）
 - [x] **M1c** 视频入库：MP4 remux（解析 moov/sample table，按 GOP 切 chunk，提取 csd）→ CLI `encrypt --kind video` + 会话上传视频
 - [x] **M2** Android 本地播放：`EavDataSource` + `EavExtractor` 接入 Media3（解密、音画同步、拖动验收通过）
-- [ ] **M3** 流式播放（★ 当前下一步）：`HttpChunkSource`(Range) + 边下边写缓存 + 拖动进度条
-- [ ] **M4** 缓存回放 / 离线模式；Keystore X25519（TEE）；正式媒体库 UI
+- [x] **M3** 流式播放：`HttpChunkSource`(Range) + SQLite/Room 边下边写缓存 + 拖动进度条（真机 4.86 GB 验收通过）
+- [ ] **M4** 缓存回放 / 离线模式（★ 当前下一步）；Keystore X25519（TEE）；正式媒体库 UI
 - [ ] **M5** 图片/音频完整浏览体验；（可选）自研 MediaCodec 播放内核、防截屏水印
 
 ## 设计要点（详见规格文档）

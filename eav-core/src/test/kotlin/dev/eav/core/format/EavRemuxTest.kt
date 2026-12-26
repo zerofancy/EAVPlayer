@@ -2,6 +2,8 @@ package dev.eav.core.format
 
 import dev.eav.core.mp4.Mp4Document
 import dev.eav.core.mp4.Mp4Parser
+import dev.eav.core.mp4.Mp4Sample
+import dev.eav.core.mp4.Mp4Track
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.SecureRandom
@@ -130,6 +132,91 @@ class EavRemuxTest {
                     readSample(mp4, orig.offset, orig.size),
                     outAudio[i].second,
                 )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * 回归防线：当源 MP4 的 mdat 音画严重非交错（例如全部音频集中写在文件最前部、视频全在后面）时，
+     * remux 仍必须按视频 GOP 时间窗分配音频样本，确保每个 chunk 内的音画时间同步、任意 Seek 只拉单块。
+     */
+    @Test
+    fun nonInterleavedMp4AlignsAudioToVideoGopWindows() {
+        val dir = kotlin.io.path.createTempDirectory("eav-remux-non-interleaved").toFile()
+        try {
+            val rawFile = File(dir, "fake.mdat")
+            val rawOut = ByteArrayOutputStream()
+            // 构造：前部放全部 9 帧音频（0s..8s），后部放全部 6 帧视频（3 个 GOP，每 3s 一个 IDR）
+            val audioSamples = ArrayList<Mp4Sample>()
+            for (sec in 0 until 9) {
+                val off = rawOut.size().toLong()
+                val payload = ByteArray(16) { (sec + 1).toByte() }
+                rawOut.write(payload)
+                val ts = sec * 48_000L
+                audioSamples += Mp4Sample(Mp4Document.AUDIO_TRACK, off, payload.size, ts, ts, true)
+            }
+            val videoSamples = ArrayList<Mp4Sample>()
+            for (i in 0 until 6) {
+                val off = rawOut.size().toLong()
+                val nalu = ByteArray(20) { (0x40 + i).toByte() }
+                // AVCC 4 字节长度前缀
+                val avcc = byteArrayOf(0, 0, 0, nalu.size.toByte()) + nalu
+                rawOut.write(avcc)
+                val sec = i * 1500L // 0s, 1.5s, 3s(IDR), 4.5s, 6s(IDR), 7.5s
+                val ts = sec * 90L
+                videoSamples += Mp4Sample(Mp4Document.VIDEO_TRACK, off, avcc.size, ts, ts, i % 2 == 0)
+            }
+            rawFile.writeBytes(rawOut.toByteArray())
+
+            val doc = Mp4Document(
+                listOf(
+                    Mp4Track(
+                        trackId = Mp4Document.VIDEO_TRACK, handler = "vide", codec = Codec.H264,
+                        timescale = 90_000, durationTs = 9 * 90_000L, width = 640, height = 360,
+                        sampleRate = 0, channels = 0, csd = byteArrayOf(0, 0, 0, 1, 0x67, 0x42),
+                        samples = videoSamples, nalLengthSize = 4,
+                    ),
+                    Mp4Track(
+                        trackId = Mp4Document.AUDIO_TRACK, handler = "soun", codec = Codec.AAC,
+                        timescale = 48_000, durationTs = 9 * 48_000L, width = 0, height = 0,
+                        sampleRate = 48_000, channels = 2, csd = byteArrayOf(0x11, 0x90.toByte()),
+                        samples = audioSamples, nalLengthSize = 0,
+                    ),
+                ),
+            )
+
+            val contentKey = ByteArray(32).also { random.nextBytes(it) }
+            val uuid = ByteArray(16).also { random.nextBytes(it) }
+            val eavBytes = ByteArrayOutputStream().also { out ->
+                EavRemux.mux(doc, rawFile, contentKey, uuid, random.nextInt(), out)
+            }.toByteArray()
+
+            val header = EavReader.parseAndVerify(eavBytes, contentKey)
+            assertEquals(3, header.chunks.size)
+            assertEquals(listOf(0L, 3_000_000L, 6_000_000L), header.chunks.map { it.startUs })
+
+            val decrypted = EavReader.decryptAll(header, contentKey, eavBytes)
+            for (idx in 0 until 3) {
+                val reader = SampleFraming.Reader(decrypted[idx])
+                val videoPts = mutableListOf<Long>()
+                val audioPts = mutableListOf<Long>()
+                var first = true
+                while (reader.hasNext()) {
+                    val s = reader.next()
+                    if (first) {
+                        assertEquals(Mp4Document.VIDEO_TRACK, s.trackId)
+                        assertTrue(s.keyframe)
+                        first = false
+                    }
+                    if (s.trackId == Mp4Document.VIDEO_TRACK) videoPts += s.ptsUs else audioPts += s.ptsUs
+                }
+                val winStart = idx * 3_000_000L
+                val winEnd = (idx + 1) * 3_000_000L
+                assertEquals(2, videoPts.size, "chunk $idx 应有 2 帧视频")
+                assertEquals(3, audioPts.size, "chunk $idx 应有 3 帧时间对齐的音频")
+                assertTrue(audioPts.all { it in winStart until winEnd }, "chunk $idx 音频时间应在 [$winStart, $winEnd): $audioPts")
             }
         } finally {
             dir.deleteRecursively()

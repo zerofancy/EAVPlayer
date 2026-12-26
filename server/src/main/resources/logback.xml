@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 控制台输出到 stdout，由 systemd journal 收集（journalctl --user -u eavplayer） -->
+<!-- 控制台输出到 stdout，由 systemd user journal 收集 -->
 <configuration>
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder>

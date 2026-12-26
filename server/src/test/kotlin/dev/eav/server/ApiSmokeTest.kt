@@ -70,8 +70,8 @@ class ApiSmokeTest {
         }
         assertEquals(HttpStatusCode.OK, resp.status)
 
-        // ---- 3. 入库一张“图片” ----
-        val payload = ByteArray(10_000).also { random.nextBytes(it) }
+        // ---- 3. 入库一张“图片”（200 KiB，跨过服务端 64 KiB 流式写出缓冲）----
+        val payload = ByteArray(200_000).also { random.nextBytes(it) }
         resp = client.post("/api/ingest") {
             header(HttpHeaders.Authorization, "Bearer $token")
             setBody(
@@ -87,7 +87,9 @@ class ApiSmokeTest {
             )
         }
         assertEquals(HttpStatusCode.Created, resp.status)
-        val id = json.parseToJsonElement(resp.bodyAsText()).jsonObject.getValue("id").jsonPrimitive.content
+        val ingestText = resp.bodyAsText()
+        assertEquals(false, ingestText.contains("wrappedKey"), "ingest 响应不应暴露 wrappedKey")
+        val id = json.parseToJsonElement(ingestText).jsonObject.getValue("id").jsonPrimitive.content
 
         // ---- 4. 未带 token → 401 ----
         assertEquals(HttpStatusCode.Unauthorized, client.get("/api/library").status)
@@ -95,7 +97,9 @@ class ApiSmokeTest {
         // ---- 5. 媒体库 ----
         resp = client.get("/api/library") { header(HttpHeaders.Authorization, "Bearer $token") }
         assertEquals(HttpStatusCode.OK, resp.status)
-        val items = json.parseToJsonElement(resp.bodyAsText()).jsonObject.getValue("items")
+        val libraryText = resp.bodyAsText()
+        assertEquals(false, libraryText.contains("wrappedKey"), "library 响应不应暴露 wrappedKey")
+        val items = json.parseToJsonElement(libraryText).jsonObject.getValue("items")
         assertEquals(1, items.toString().split("\"id\"").size - 1)
 
         // ---- 6. 明文头 ----
@@ -127,21 +131,34 @@ class ApiSmokeTest {
         // ---- 8. 密文数据 + 解密比对 ----
         resp = client.get("/api/files/$id/data") { header(HttpHeaders.Authorization, "Bearer $token") }
         assertEquals(HttpStatusCode.OK, resp.status)
+        assertEquals("bytes", resp.headers[HttpHeaders.AcceptRanges])
         val ciphertext = resp.body<ByteArray>()
+        assertEquals(ciphertext.size.toString(), resp.headers[HttpHeaders.ContentLength])
         val header = EavReader.parseAndVerify(headerBytes, contentKey) // 头 MAC 校验
         val plaintexts = EavReader.decryptAll(header, contentKey, ciphertext)
         assertEquals(1, plaintexts.size)
         assertContentEquals(payload, plaintexts[0])
 
-        // ---- 9. Range 请求 ----
+        // ---- 9. Range 请求（含跨 64 KiB 缓冲区间 + 开放尾部区间）----
         resp = client.get("/api/files/$id/data") {
             header(HttpHeaders.Authorization, "Bearer $token")
-            header(HttpHeaders.Range, "bytes=100-199")
+            header(HttpHeaders.Range, "bytes=100-150099")
         }
         assertEquals(HttpStatusCode.PartialContent, resp.status)
-        assertEquals("bytes 100-199/${ciphertext.size}", resp.headers[HttpHeaders.ContentRange])
+        assertEquals("bytes 100-150099/${ciphertext.size}", resp.headers[HttpHeaders.ContentRange])
+        assertEquals("150000", resp.headers[HttpHeaders.ContentLength])
         val slice = resp.body<ByteArray>()
-        assertContentEquals(ciphertext.copyOfRange(100, 200), slice)
+        assertContentEquals(ciphertext.copyOfRange(100, 150_100), slice)
+
+        // 开放尾部 Range
+        val tailStart = ciphertext.size - 1024
+        resp = client.get("/api/files/$id/data") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header(HttpHeaders.Range, "bytes=$tailStart-")
+        }
+        assertEquals(HttpStatusCode.PartialContent, resp.status)
+        assertEquals("bytes $tailStart-${ciphertext.size - 1}/${ciphertext.size}", resp.headers[HttpHeaders.ContentRange])
+        assertContentEquals(ciphertext.copyOfRange(tailStart, ciphertext.size), resp.body<ByteArray>())
 
         // 越界 Range → 416
         resp = client.get("/api/files/$id/data") {
@@ -149,6 +166,13 @@ class ApiSmokeTest {
             header(HttpHeaders.Range, "bytes=999999999-")
         }
         assertEquals(HttpStatusCode.RequestedRangeNotSatisfiable, resp.status)
+
+        // 非法 Range → 400
+        resp = client.get("/api/files/$id/data") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header(HttpHeaders.Range, "bytes=99999999999999999999999999-")
+        }
+        assertEquals(HttpStatusCode.BadRequest, resp.status)
     }
 }
 

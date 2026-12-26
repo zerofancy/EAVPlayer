@@ -6,7 +6,6 @@ import androidx.media3.datasource.DataSpec
 import dev.eav.core.hexToBytes
 import dev.eav.core.crypto.ChunkCipher
 import dev.eav.core.format.EavReader
-import java.io.File
 import java.io.RandomAccessFile
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -20,8 +19,8 @@ import org.junit.Assume.assumeTrue
  */
 class RealFileDataSourceTest {
 
-    private val eav = File("/tmp/eav-m1c/full.eav")
-    private val keyFile = File("/tmp/eav-m1c/full.eav.key")
+    private val eav = RealTestMedia.eav
+    private val keyFile = RealTestMedia.keyFile
 
     @Test
     fun streamingViewMatchesIndependentDecryption() {

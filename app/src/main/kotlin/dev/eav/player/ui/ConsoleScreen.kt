@@ -2,6 +2,7 @@ package dev.eav.player.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,58 +26,67 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.eav.core.EavConstants
 import dev.eav.core.format.EavReader
 import dev.eav.core.toHex
 import dev.eav.player.crypto.DeviceKeyManager
+import dev.eav.player.data.cache.ChunkCacheStore
+import dev.eav.player.data.db.CachedMediaEntity
 import dev.eav.player.net.ApiClient
+import dev.eav.player.net.MediaItem
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 /**
  * 开发控制台界面（纯 Jetpack Compose，M4 再演进为正式媒体库 UI）：
- * 登录 → 生成/加载设备密钥 → 注册公钥 → 浏览媒体库 → 拉取并解密验证 → 播放本地 EAV。
+ * 登录 → 生成/加载设备密钥 → 注册公钥 → 浏览媒体库并流式播放（M3，SQLite+Room 缓存）→ 播放本地 EAV（M2）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConsoleScreen(
+    serverUrl: String,
+    onServerUrlChange: (String) -> Unit,
+    token: String?,
+    onTokenChange: (String?) -> Unit,
+    libraryItems: List<MediaItem>,
+    onLibraryItemsChange: (List<MediaItem>) -> Unit,
+    status: String,
+    onStatusChange: (String) -> Unit,
+    logs: List<String>,
+    onAppendLog: (String) -> Unit,
+    cacheStore: ChunkCacheStore,
     onPlayLocal: (String) -> Unit,
+    onPlayRemote: (MediaItem) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyManager = remember(context) { DeviceKeyManager(context.applicationContext) }
 
-    var serverUrl by rememberSaveable { mutableStateOf("https://eavplayer.ntutn.top/") }
     val passwordState = rememberTextFieldState("changeme")
     var localPath by rememberSaveable { mutableStateOf("/data/data/dev.eav.player/files/eav-sample.eav") }
-    var status by rememberSaveable { mutableStateOf("就绪") }
-    var token by remember { mutableStateOf<String?>(null) }
-    var apiClient by remember { mutableStateOf<ApiClient?>(null) }
-    val logs = remember {
-        mutableStateListOf(
-            "就绪。默认走公网映射 https://eavplayer.ntutn.top/，局域网可用 http://192.168.5.42:39571",
-        )
+
+    val apiClient = remember(serverUrl) { ApiClient(serverUrl.trim()) }
+    DisposableEffect(apiClient) {
+        onDispose { apiClient.close() }
     }
 
-    fun appendLog(msg: String) {
-        logs += msg
-    }
-
-    fun ensureApi(): ApiClient {
-        apiClient?.let { return it }
-        return ApiClient(serverUrl.trim()).also { apiClient = it }
-    }
+    val cachedMediaList by cacheStore.observeAllMedia().collectAsState(initial = emptyList())
+    val cachedById = remember(cachedMediaList) { cachedMediaList.associateBy { it.mediaId } }
 
     Scaffold(
         topBar = {
@@ -93,10 +103,7 @@ fun ConsoleScreen(
         ) {
             OutlinedTextField(
                 value = serverUrl,
-                onValueChange = {
-                    serverUrl = it
-                    apiClient = null
-                },
+                onValueChange = onServerUrlChange,
                 label = { Text("服务器地址") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -111,17 +118,16 @@ fun ConsoleScreen(
 
             FilledTonalButton(
                 onClick = {
-                    apiClient = null
                     scope.launch {
                         try {
-                            status = "登录中…"
-                            val t = ensureApi().login(passwordState.text.toString())
-                            token = t
-                            appendLog("登录成功，token = ${t.take(16)}…")
-                            status = "已登录"
+                            onStatusChange("登录中…")
+                            val t = apiClient.login(passwordState.text.toString())
+                            onTokenChange(t)
+                            onAppendLog("登录成功，token = ${t.take(16)}…")
+                            onStatusChange("已登录")
                         } catch (e: Exception) {
-                            appendLog("登录失败: $e")
-                            status = "登录失败"
+                            onAppendLog("登录失败: $e")
+                            onStatusChange("登录失败")
                         }
                     }
                 },
@@ -134,18 +140,18 @@ fun ConsoleScreen(
                 onClick = {
                     val t = token
                     if (t == null) {
-                        appendLog("请先登录")
+                        onAppendLog("请先登录")
                         return@FilledTonalButton
                     }
                     scope.launch {
                         try {
                             val pk = keyManager.ensurePublicKey()
-                            appendLog("设备公钥: ${pk.toHex()}")
-                            ensureApi().putPublicKey(t, pk)
-                            appendLog("公钥已注册到服务端")
-                            status = "公钥已注册"
+                            onAppendLog("设备公钥: ${pk.toHex()}")
+                            apiClient.putPublicKey(t, pk)
+                            onAppendLog("公钥已注册到服务端")
+                            onStatusChange("公钥已注册")
                         } catch (e: Exception) {
-                            appendLog("注册失败: $e")
+                            onAppendLog("注册失败: $e")
                         }
                     }
                 },
@@ -158,19 +164,20 @@ fun ConsoleScreen(
                 onClick = {
                     val t = token
                     if (t == null) {
-                        appendLog("请先登录")
+                        onAppendLog("请先登录")
                         return@FilledTonalButton
                     }
                     scope.launch {
                         try {
-                            val items = ensureApi().library(t)
-                            appendLog("媒体库 ${items.size} 项:")
+                            val items = apiClient.library(t)
+                            onLibraryItemsChange(items)
+                            onAppendLog("媒体库 ${items.size} 项:")
                             items.forEach {
-                                appendLog("  [${it.kind}] ${it.title} id=${it.id.take(8)}… size=${it.size}")
+                                onAppendLog("  [${it.kind}] ${it.title} id=${it.id.take(8)}… size=${formatSize(it.size)}")
                             }
-                            status = "媒体库: ${items.size} 项"
+                            onStatusChange("媒体库: ${items.size} 项")
                         } catch (e: Exception) {
-                            appendLog("获取媒体库失败: $e")
+                            onAppendLog("获取媒体库失败: $e")
                         }
                     }
                 },
@@ -179,42 +186,60 @@ fun ConsoleScreen(
                 Text("3. 刷新媒体库")
             }
 
+            // M3 远程媒体库列表：视频条目支持直接点击流式播放，并展示 Room 记录的本地缓存进度
+            if (libraryItems.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "远程媒体库（点击视频流式播放 · M3）",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    libraryItems.forEach { item ->
+                        MediaLibraryItemCard(
+                            item = item,
+                            cached = cachedById[item.id],
+                            onStreamPlay = { onPlayRemote(item) },
+                        )
+                    }
+                }
+            }
+
             FilledTonalButton(
                 onClick = {
                     val t = token
                     if (t == null) {
-                        appendLog("请先登录")
+                        onAppendLog("请先登录")
                         return@FilledTonalButton
                     }
                     scope.launch {
                         try {
-                            val items = ensureApi().library(t)
+                            val items = apiClient.library(t)
+                            onLibraryItemsChange(items)
                             val item = items.firstOrNull()
                             if (item == null) {
-                                appendLog("媒体库为空")
+                                onAppendLog("媒体库为空")
                                 return@launch
                             }
-                            appendLog("拉取 ${item.title} …")
-                            val client = ensureApi()
-                            val headerBytes = client.readHeader(t, item.id)
-                            val envelope = client.readKeyEnvelope(t, item.id)
-                            val ciphertext = client.readData(t, item.id)
+                            onAppendLog("拉取 ${item.title} …")
+                            val headerBytes = apiClient.readHeader(t, item.id)
+                            val envelope = apiClient.readKeyEnvelope(t, item.id)
+                            val ciphertext = apiClient.readData(t, item.id)
 
                             val uuid = headerBytes.copyOfRange(8, 24)
                             val info = EavConstants.hpkeInfo(uuid)
                             val contentKey = keyManager.openKeyEnvelope(envelope, info)
-                            appendLog("content key 解封成功: ${contentKey.toHex().take(16)}…")
+                            onAppendLog("content key 解封成功: ${contentKey.toHex().take(16)}…")
 
                             val header = EavReader.parseAndVerify(headerBytes, contentKey)
-                            appendLog("头 MAC 校验通过: ${header.chunks.size} chunk, flags=0x${header.flags.toString(16)}")
+                            onAppendLog("头 MAC 校验通过: ${header.chunks.size} chunk, flags=0x${header.flags.toString(16)}")
 
                             val plaintexts = EavReader.decryptAll(header, contentKey, ciphertext)
                             val payloadSize = plaintexts.sumOf { it.size.toLong() }
-                            appendLog("解密完成: $payloadSize 字节 (服务端记录 ${item.payloadSize})")
-                            status = if (payloadSize == item.payloadSize) "✓ 全链路验证通过" else "✗ 大小不匹配"
+                            onAppendLog("解密完成: $payloadSize 字节 (服务端记录 ${item.payloadSize})")
+                            onStatusChange(if (payloadSize == item.payloadSize) "✓ 全链路验证通过" else "✗ 大小不匹配")
                         } catch (e: Exception) {
-                            appendLog("验证失败: $e")
-                            status = "验证失败"
+                            onAppendLog("验证失败: $e")
+                            onStatusChange("验证失败")
                         }
                     }
                 },
@@ -275,4 +300,59 @@ fun ConsoleScreen(
             }
         }
     }
+}
+
+@Composable
+private fun MediaLibraryItemCard(
+    item: MediaItem,
+    cached: CachedMediaEntity?,
+    onStreamPlay: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val cacheSummary = when {
+                    cached == null || cached.chunkCount <= 0 -> "未缓存"
+                    cached.isFullyCached -> "已完整缓存（${cached.chunkCount} 块）"
+                    else -> "缓存 ${cached.cachedChunks}/${cached.chunkCount} 块（${formatSize(cached.cachedBytes)}）"
+                }
+                Text(
+                    text = "[${item.kind}] ${formatSize(item.size)} · $cacheSummary",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (item.kind == "video") {
+                Button(onClick = onStreamPlay) {
+                    Text("流式播放")
+                }
+            }
+        }
+    }
+}
+
+private fun formatSize(bytes: Long): String {
+    if (bytes < 1024L) return "${bytes} B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.US, "%.1f KiB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(Locale.US, "%.1f MiB", mb)
+    return String.format(Locale.US, "%.2f GiB", mb / 1024.0)
 }

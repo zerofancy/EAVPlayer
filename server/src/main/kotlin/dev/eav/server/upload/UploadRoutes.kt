@@ -1,6 +1,7 @@
 package dev.eav.server.upload
 
 import dev.eav.server.MediaEntry
+import dev.eav.server.toPublicDto
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.call
 import io.ktor.server.request.receiveChannel
@@ -87,7 +88,7 @@ fun Route.uploadRoutes(uploads: UploadService) = route("/api/uploads") {
         uploads.authenticate(call.request.headers["Authorization"])
         val id = call.parameters["id"] ?: uploadInvalid("缺少 id")
         val entry: MediaEntry = uploads.complete(id)
-        call.respond(entry)
+        call.respond(entry.toPublicDto())
     }
 
     delete("/{id}") {

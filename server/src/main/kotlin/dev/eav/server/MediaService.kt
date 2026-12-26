@@ -33,6 +33,26 @@ data class MediaEntry(
     val wrappedKey: String,
 )
 
+/** 对外暴露的媒体元数据 DTO（不含服务端内部 wrappedKey）。 */
+@Serializable
+data class MediaItemDto(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val size: Long,
+    val payloadSize: Long,
+    val createdAt: Long,
+)
+
+fun MediaEntry.toPublicDto(): MediaItemDto = MediaItemDto(
+    id = id,
+    title = title,
+    kind = kind,
+    size = size,
+    payloadSize = payloadSize,
+    createdAt = createdAt,
+)
+
 /**
  * 媒体库 + 密钥服务（单用户）。
  *
@@ -205,34 +225,39 @@ class MediaService(val dataDir: File, private val password: String) {
         return Hpke.sealToPublicKey(getPubkey(), info, contentKey, aad = info)
     }
 
+    /** 流式数据切片描述：由路由层按块写出，避免大文件或大 Range 读入整块内存。 */
     class DataSlice(
-        val bytes: ByteArray,
+        val file: File,
+        val start: Long,
+        val length: Long,
         val status: HttpStatusCode,
         val contentRange: String?,
     )
 
-    /** Range 请求读取密文（单区间；不支持多区间）。 */
+    /** Range 请求解析与切片定位（单区间；不支持多区间；流式写出不整文件进内存）。 */
     fun readData(id: String, rangeHeader: String?): DataSlice {
         val file = mediaFile(id)
         val len = file.length()
         if (rangeHeader == null) {
-            return DataSlice(file.readBytes(), HttpStatusCode.OK, null)
+            return DataSlice(file, 0L, len, HttpStatusCode.OK, null)
         }
         val match = RANGE_REGEX.matchEntire(rangeHeader.trim())
             ?: throw BadRequestException("unsupported Range: $rangeHeader")
-        val start = match.groupValues[1].toLong()
-        val endIncl = if (match.groupValues[2].isEmpty()) len - 1
-        else match.groupValues[2].toLong().coerceAtMost(len - 1)
-        if (start > endIncl || start >= len) {
-            return DataSlice(ByteArray(0), HttpStatusCode.RequestedRangeNotSatisfiable, "bytes */$len")
+        val start = match.groupValues[1].toLongOrNull()
+            ?: throw BadRequestException("invalid Range start: $rangeHeader")
+        val endRaw = match.groupValues[2]
+        val endIncl = if (endRaw.isEmpty()) {
+            len - 1
+        } else {
+            val parsed = endRaw.toLongOrNull()
+                ?: throw BadRequestException("invalid Range end: $rangeHeader")
+            parsed.coerceAtMost(len - 1)
         }
-        val count = (endIncl - start + 1).toInt()
-        val buf = ByteArray(count)
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(start)
-            raf.readFully(buf)
+        if (len == 0L || start > endIncl || start >= len) {
+            return DataSlice(file, 0L, 0L, HttpStatusCode.RequestedRangeNotSatisfiable, "bytes */$len")
         }
-        return DataSlice(buf, HttpStatusCode.PartialContent, "bytes $start-$endIncl/$len")
+        val count = endIncl - start + 1L
+        return DataSlice(file, start, count, HttpStatusCode.PartialContent, "bytes $start-$endIncl/$len")
     }
 
     // ------------------------------------------------------------------

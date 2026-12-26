@@ -89,4 +89,75 @@ object TestEavBuilder {
         return BuiltEav(file, logical, key, EavReader.parse(headerBytes), plains, expected)
     }
 
+    /** 合成多 chunk EAV（每块 1s，含视频关键帧 + 音频帧 + 非关键帧），供 M3 预读/Seek/缓存测试。 */
+    fun buildMultiChunk(chunkCount: Int): BuiltEav {
+        require(chunkCount >= 2)
+        val random = SecureRandom()
+        val key = ByteArray(32).also { random.nextBytes(it) }
+        val uuid = ByteArray(16).also { random.nextBytes(it) }
+        val salt = random.nextInt()
+
+        val sps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e)
+        val pps = byteArrayOf(0, 0, 0, 1, 0x68, 0xce.toByte())
+        val durationUs = chunkCount * 1_000_000L
+        val tracks = listOf(
+            TrackMeta(
+                trackId = 0, codec = Codec.H264, timescale = 90000, durationTs = chunkCount * 90000L,
+                width = 640, height = 360, csd = sps + pps,
+            ),
+            TrackMeta(
+                trackId = 1, codec = Codec.AAC, timescale = 48000, durationTs = chunkCount * 48000L,
+                sampleRate = 48000, channels = 2, csd = byteArrayOf(0x11, 0x90.toByte()),
+            ),
+        )
+
+        val expected = ArrayList<ExpectedSample>()
+        val plains = ArrayList<ByteArray>(chunkCount)
+        for (i in 0 until chunkCount) {
+            val baseUs = i * 1_000_000L
+            val chunkSamples = listOf(
+                ExpectedSample(0, true, baseUs, byteArrayOf(0, 0, 0, 1, 0x65) + ByteArray(256) { (i + 1).toByte() }),
+                ExpectedSample(1, true, baseUs, ByteArray(128) { (i + 11).toByte() }),
+                ExpectedSample(0, false, baseUs + 33_333L, byteArrayOf(0, 0, 0, 1, 0x41) + ByteArray(180) { (i + 21).toByte() }),
+            )
+            expected += chunkSamples
+            plains += chunkSamples
+                .map { SampleFraming.write(it.trackId, it.keyframe, it.ptsUs, it.payload) }
+                .reduce { acc, b -> acc + b }
+        }
+
+        val flags = EavConstants.FLAG_HAS_VIDEO or EavConstants.FLAG_HAS_AUDIO
+        fun headerWith(entries: List<ChunkEntry>): ByteArray =
+            EavWriter.buildHeader(EavHeader(flags, uuid, salt, durationUs, tracks, entries), key)
+
+        val probeEntries = plains.mapIndexed { i, p -> ChunkEntry(0L, p.size + 16, i * 1_000_000L) }
+        val headerSize = headerWith(probeEntries).size
+        var offset = headerSize.toLong()
+        val realEntries = plains.mapIndexed { i, p ->
+            val e = ChunkEntry(offset, p.size + 16, i * 1_000_000L)
+            offset += p.size + 16L
+            e
+        }
+        val headerBytes = headerWith(realEntries)
+        check(headerBytes.size == headerSize)
+
+        val cipher = ChunkCipher(key, uuid, salt)
+        val fileOut = java.io.ByteArrayOutputStream()
+        val logicalOut = java.io.ByteArrayOutputStream()
+        fileOut.write(headerBytes)
+        logicalOut.write(headerBytes)
+        for (i in plains.indices) {
+            fileOut.write(cipher.seal(i, plains[i]))
+            logicalOut.write(plains[i])
+        }
+        return BuiltEav(
+            file = fileOut.toByteArray(),
+            logical = logicalOut.toByteArray(),
+            contentKey = key,
+            header = EavReader.parse(headerBytes),
+            chunkPlaintexts = plains,
+            samples = expected,
+        )
+    }
+
 }

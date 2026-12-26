@@ -42,10 +42,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SliderState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,44 +75,43 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.compose.PlayerSurface
 import androidx.media3.ui.compose.SURFACE_TYPE_SURFACE_VIEW
 import dev.eav.core.hexToBytes
+import dev.eav.player.crypto.DeviceKeyManager
+import dev.eav.player.data.cache.ChunkCacheStore
+import dev.eav.player.net.ApiClient
 import dev.eav.player.player.EavDataSource
 import dev.eav.player.player.EavExtractor
+import dev.eav.player.player.FileChunkSource
+import dev.eav.player.player.HttpChunkSource
+import dev.eav.player.player.RemotePlaybackPreparer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
-import kotlinx.coroutines.delay
 
 /**
- * 本地 .eav 播放页（纯 Jetpack Compose + Media3 官方 [PlayerSurface]）：
- * - 读取同名 `.key` sidecar（32 字节 hex content key）
- * - 经 [EavDataSource]（解密）+ [EavExtractor]（解析）喂给 [ExoPlayer]
- * - 全部播放控制（返回、播放/暂停、快进/快退 10s、拖动进度条、时间显示）均由 Compose 实现
+ * 统一 EAV 播放页（纯 Jetpack Compose + Media3 官方 [PlayerSurface]）：
+ * - [PlaybackSource.Local]（M2）：读取本地 `.eav` + 同名 `.key` sidecar，走 [FileChunkSource]
+ * - [PlaybackSource.Remote]（M3）：拉取 `header`/`key`（HPKE 解封）+ 走 [HttpChunkSource] HTTP Range 流式播放，
+ *   并在后台异步将密文块写入本地缓存 + SQLite/Room 登记。
  */
 @OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerScreen(
-    path: String,
+    source: PlaybackSource,
+    cacheStore: ChunkCacheStore,
     onBack: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    // 校验文件与 .key sidecar
-    val loadResult = remember(path) { loadLocalEav(path) }
-    val errorMsg = loadResult.error
-    if (errorMsg != null) {
-        PlayerErrorScreen(message = errorMsg, onBack = onBack)
-        return
-    }
-    val eavFile = loadResult.eavFile!!
-    val contentKey = loadResult.contentKey!!
 
     // 进入播放页自动切换横屏 + 隐藏系统栏 + 保持常亮，退出还原
     DisposableEffect(context) {
@@ -131,16 +132,156 @@ fun PlayerScreen(
         }
     }
 
-    val player = remember(path) {
-        ExoPlayer.Builder(context.applicationContext).build().apply {
-            val mediaSource = ProgressiveMediaSource.Factory(
-                DataSource.Factory { EavDataSource(eavFile, contentKey) },
-                EavExtractor.FACTORY,
-            ).createMediaSource(MediaItem.fromUri(Uri.fromFile(eavFile).toString()))
-            setMediaSource(mediaSource)
-            prepare()
-            playWhenReady = true
+    var sessionState by remember(source) { mutableStateOf<PlayerSessionState>(PlayerSessionState.Loading) }
+
+    // 异步准备播放会话（本地或远程流式）
+    LaunchedEffect(source) {
+        sessionState = PlayerSessionState.Loading
+        sessionState = when (source) {
+            is PlaybackSource.Local -> {
+                val loaded = withContext(Dispatchers.IO) { loadLocalEav(source.path) }
+                val err = loaded.error
+                if (err != null) {
+                    PlayerSessionState.Error(err)
+                } else {
+                    val file = loaded.eavFile!!
+                    val key = loaded.contentKey!!
+                    PlayerSessionState.Ready(
+                        title = file.name,
+                        uri = Uri.fromFile(file),
+                        dataSourceFactory = DataSource.Factory { EavDataSource(FileChunkSource(file), key) },
+                        onRelease = {},
+                    )
+                }
+            }
+
+            is PlaybackSource.Remote -> {
+                val apiClient = ApiClient(source.serverUrl)
+                val keyManager = DeviceKeyManager(context.applicationContext)
+                try {
+                    val prepared = withContext(Dispatchers.IO) {
+                        RemotePlaybackPreparer.prepare(
+                            apiClient = apiClient,
+                            token = source.token,
+                            media = source.media,
+                            keyManager = keyManager,
+                            cacheStore = cacheStore,
+                        )
+                    }
+                    val httpSource: HttpChunkSource = prepared.chunkSource
+                    PlayerSessionState.Ready(
+                        title = source.media.title,
+                        uri = httpSource.uri,
+                        dataSourceFactory = DataSource.Factory {
+                            EavDataSource(httpSource, prepared.contentKey)
+                        },
+                        onRelease = {
+                            httpSource.release()
+                            apiClient.close()
+                        },
+                    )
+                } catch (e: Exception) {
+                    apiClient.close()
+                    PlayerSessionState.Error("流式起播准备失败：${e.message ?: e}")
+                }
+            }
         }
+    }
+
+    // 退出或切换播放源时释放流式会话资源
+    DisposableEffect(sessionState) {
+        val ready = sessionState as? PlayerSessionState.Ready
+        onDispose { ready?.onRelease?.invoke() }
+    }
+
+    val cacheStatusFlow = remember(source) {
+        when (source) {
+            is PlaybackSource.Remote -> cacheStore.observeMedia(source.media.id)
+            is PlaybackSource.Local -> flowOf(null)
+        }
+    }
+    val cachedMedia by cacheStatusFlow.collectAsState(initial = null)
+    val badgeText = remember(source, cachedMedia) {
+        when (source) {
+            is PlaybackSource.Local -> "本地"
+            is PlaybackSource.Remote -> {
+                val c = cachedMedia
+                when {
+                    c == null || c.chunkCount <= 0 -> "流式"
+                    c.isFullyCached -> "已缓存 ${c.chunkCount}/${c.chunkCount}"
+                    else -> "流式 · 缓存 ${c.cachedChunks}/${c.chunkCount}"
+                }
+            }
+        }
+    }
+
+    when (val state = sessionState) {
+        PlayerSessionState.Loading -> PlayerLoadingScreen(
+            message = if (source is PlaybackSource.Remote) "正在获取密钥并校验容器头…" else "正在加载本地文件…",
+            onBack = onBack,
+        )
+
+        is PlayerSessionState.Error -> PlayerErrorScreen(
+            message = state.message,
+            onBack = onBack,
+        )
+
+        is PlayerSessionState.Ready -> ActivePlayerView(
+            title = state.title,
+            badgeText = badgeText,
+            uri = state.uri,
+            dataSourceFactory = state.dataSourceFactory,
+            onBack = onBack,
+        )
+    }
+}
+
+private sealed interface PlayerSessionState {
+    data object Loading : PlayerSessionState
+    data class Error(val message: String) : PlayerSessionState
+    class Ready(
+        val title: String,
+        val uri: Uri,
+        val dataSourceFactory: DataSource.Factory,
+        val onRelease: () -> Unit,
+    ) : PlayerSessionState
+}
+
+@OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ActivePlayerView(
+    title: String,
+    badgeText: String,
+    uri: Uri,
+    dataSourceFactory: DataSource.Factory,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val player = remember(uri, dataSourceFactory) {
+        // 适配高码率 EAV 分块流式：10~20s 缓冲窗口（约 2~4 个 GOP 块），兼顾起播/Seek 速度与内存占用
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 10_000,
+                /* maxBufferMs = */ 20_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+            )
+            .build()
+        ExoPlayer.Builder(context.applicationContext)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
+                val mediaSource = ProgressiveMediaSource.Factory(
+                    dataSourceFactory,
+                    EavExtractor.FACTORY,
+                ).createMediaSource(MediaItem.fromUri(uri))
+                setMediaSource(mediaSource)
+                prepare()
+                playWhenReady = true
+            }
     }
 
     var isPlaying by remember(player) { mutableStateOf(true) }
@@ -269,9 +410,10 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // 顶部栏：返回 + 文件名
+                // 顶部栏：返回 + 标题 + 流式/缓存状态标签
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
@@ -291,12 +433,24 @@ fun PlayerScreen(
                         )
                     }
                     Text(
-                        text = eavFile.name,
+                        text = title,
                         color = Color.White,
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    Surface(
+                        color = Color.White.copy(alpha = 0.18f),
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
                 }
 
                 // 中央控制：快退 10s / 播放暂停 / 快进 10s
@@ -427,6 +581,27 @@ fun PlayerScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PlayerLoadingScreen(message: String, onBack: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .safeDrawingPadding()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            CircularProgressIndicator(color = Color.White)
+            Text(text = message, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+            Button(onClick = onBack) { Text("取消") }
         }
     }
 }

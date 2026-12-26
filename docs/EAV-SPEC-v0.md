@@ -123,7 +123,7 @@ aad   = "EAV1" ‖ fileUuid(16) ‖ I2OSP(chunkIndex, 4) // 绑定文件与位�
 ciphertext = AES-256-GCM(Kc, nonce, aad, plaintext)  // 输出 = 密文 ‖ tag(16)
 ```
 
-- **chunk 按视频关键帧（GOP 边界）切分**（M1 remux 实现），每块可独立解码 → 拖动 = 二分查找 chunk 表 + Range 请求；
+- **chunk 按视频关键帧（GOP 边界）切分，并按时间窗对齐音画**（M1c remux 实现）：每个 chunk 包含同一 GOP 时间窗 `[startUs[i], startUs[i+1])` 内的视频与音频样本，块首为视频 IDR 帧，块内其余样本按 `dtsUs` 稳定归并 → 每块音画自包含、可独立解码，拖动 = 二分查找 chunk 表 + 单块 Range 请求；
 - AAD 绑定阻止跨文件替换与块重排；
 - blob 模式（图片/音频）：整个负载一个 chunk，`FLAG_BLOB` 表示 chunk 明文不做样本分帧。
 
@@ -153,7 +153,7 @@ payload 保持原编码访问单元（不解码不重编码）：
 | PUT | `/api/me/pubkey` | `{"publicKey": base64(32B X25519)}` 注册设备公钥（绑定登录态） |
 | GET | `/api/me/pubkey` | 查询已注册公钥 |
 | GET | `/api/library` | 媒体列表（id/title/kind/size/payloadSize/createdAt） |
-| POST | `/api/ingest` | multipart：`title`、`kind(image\|audio\|video)`、`file`；服务端生成 Kc、加密入库。**video 当前 501（M1 实现 remux）** |
+| POST | `/api/ingest` | multipart：`title`、`kind(image\|audio)`、`file`；服务端生成 Kc、加密入库。`video` 返回 400 并引导走 `/api/uploads` 会话上传 |
 | GET | `/api/files/{id}/header` | 明文头二进制（`application/octet-stream`，含 chunk 表与 MAC） |
 | GET | `/api/files/{id}/key` | `{"envelope": base64(80B HPKE 信封)}` |
 | GET | `/api/files/{id}/data` | 密文；支持 `Range: bytes=a-b`（单区间，206 + Content-Range；越界 416） |
@@ -183,7 +183,7 @@ UPLOADING ──complete 收齐──▶ VERIFYING ──加密入库──▶ R
 - **租约**：24h 过期（410 `UPLOAD_EXPIRED`），过期后同幂等键重发即重建新会话；
 - **限流**：令牌桶，签发 10 突发/20 每分，固化 5 突发/30 每分（429 + `Retry-After`）；
 - **上限**：`EAV_MAX_UPLOAD_BYTES`（默认 8 GiB）；blob 类（image/audio 单 chunk 封装）
-  额外受 chunk 表 u32/Int 限制为 2 GiB−16；video 待 M1c（按 GOP 多 chunk 后仅受总大小限制）；
+  额外受 chunk 表 u32/Int 限制为 2 GiB−16；video 按 GOP 多 chunk 封装（M1c 已实现），仅受总大小限制；
 - **错误格式**：`{"error":{"code","message","retryable"}}`，code 取自
   `INVALID_REQUEST / NOT_FOUND / STATE_CONFLICT / UPLOAD_EXPIRED / INCOMPLETE /
    CHUNK_SIZE_MISMATCH / IDEMPOTENCY_CONFLICT / FILE_TOO_LARGE / RATE_LIMITED / NOT_IMPLEMENTED`；

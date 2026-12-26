@@ -1,7 +1,7 @@
 # EAVPlayer 里程碑规划（Milestones）
 
 状态标记：✅ 完成 · 🚧 进行中 · ⬜ 未开始
-更新日期：2026-12-20
+更新日期：2026-12-26
 
 总路线：**规格 → 核心库 → 服务端 → 视频入库 → 播放 → 流式 → 缓存/离完善化**
 每个里程碑结束时项目都处于「可构建、测试全绿、可演示」的状态。
@@ -14,7 +14,7 @@
 
 - [x] `docs/EAV-SPEC-v0.md`：容器二进制布局、密钥层级、HTTP API、播放管线
 - [x] Gradle 多模块骨架（eav-core / eav-cli / server / app）
-- [x] 统一工具链：Gradle 8.14.3 wrapper + AGP 8.13.2 + Kotlin 2.2.21 + JVM target 17
+- [x] 统一工具链：Gradle 9.6.0 wrapper + AGP 9.5.3 + Kotlin 2.5.0 + Version Catalog + JVM target 17（M0 初始 8.14.3/8.13.2/2.2.21，后续已统一升级）
 - [x] README：架构说明、快速开始、里程碑清单
 
 **验收**：`./gradlew projects` 正常列出 4 个模块。
@@ -123,7 +123,7 @@
 > - **模拟器实测（AVD `eavtest`，`full.eav` 629MB，H.264 720p23.976 + AAC，44:16）**：
 >   - 起播正常出画并持续推进：`00:00 → 00:09 → 00:17`，SurfaceView BLAST 层以 `23.98 Hz` 持续刷新视频帧；
 >   - 拖动（seek）正常：前向拖至 `06:34`、`22:08`（中点），后向拖至 `04:41`，拖动后视频帧时间戳持续推进、音频 `AudioTrack` 正常播放（全片 44:17 播放实测 `xruns=0`）、`logcat *:E` 无异常；
->   - `PlayerActivity` / `EavExtractor` / `EavDataSource` 诊断探针已全部移除。
+>   - 播放管线（`EavExtractor` / `EavDataSource` / 播放页）诊断探针已全部移除，并已收口为纯 Jetpack Compose 单 Activity（`MainActivity` + `PlayerScreen`）。
 > - **自动化测试（40 个全绿）**：`eav-core` 25（含新增 `AvccSampleToAnnexBTest` 7 个 + `EavRemuxTest` Annex-B 逐样本断言）、`server` 4、`app` 11（含 `FormatDiffTest` csd 逐字节与 Annex-B 回归断言、`EavDataSourceTest`、`EavExtractorTest`、`ExoPlayerFlowSimulationTest`、`RealFileDataSourceTest`）。
 
 **目标**：Android 上播一个 `.eav` 文件，音画同步、可拖动。
@@ -151,17 +151,30 @@
 
 ---
 
-## ⬜ M3 — 流式播放
+## ✅ M3 — 流式播放
 
-**目标**：不落地整文件，边下边播，拖动走 Range。
+> **验收记录（2026-12-26）**：
+> - **真机实测（`NX888J`，Android 17 / API 37，局域网 4.86 GB / 65:40 婚礼录像 `1620×1080 H.264 + AAC`，788 chunks）**：
+>   - 首帧起播正常出画、音画同步；
+>   - 跨全片 9 个位置（含 `02:10`、`15:55`、`33:05`、`46:40`、`55:55`、`63:00`，覆盖 >4 GiB 64-bit Range 偏移）连续拖动均秒播，每次仅按需拉取目标窗口约 6～7 块；
+>   - SQLite + Room（`eav_player.db`）实时登记 65/788 块（382 MiB），全程零 OOM、零 `ExoPlaybackException` / `StuckPlayerException`。
+> - **实测暴露并根治的问题**：
+>   1. `DeviceKeyManager` 加密 X25519 私钥时手动传入 IV 触发 Android Keystore `Caller-provided IV not permitted` → 改为 Keystore 自动生成随机 12B IV 并显式指定 AES-256；
+>   2. `EavRemux` 原按 MP4 偏移合并双轨导致非紧交错 MP4 音画分块错位 → 改为按视频 GOP 时间窗对齐归桶音频并按 `dtsUs` 稳定归并，同步更新 `docs/EAV-SPEC-v0.md` 与 `EavRemuxTest` 回归测试；
+>   3. 服务端 `/api/files/{id}/data` 改为 64 KiB 流式写出、`MediaItemDto` 剥离内部 `wrappedKey`；客户端 `HttpChunkSource` 限制异步写盘字节预算（24 MiB）并为 ExoPlayer 配置 10～20s 流式 `DefaultLoadControl`。
+> - **自动化测试（48 个全绿）**：`eav-core` 26（新增非交错 MP4 时间窗对齐用例）、`server` 4（新增流式 Range / 不暴露 `wrappedKey` 断言）、`app` 18（含真实 SQLite+Room `RoomMediaCacheStoreTest` 2 个 + `HttpChunkSourceTest` 5 个，覆盖 4.86 GB 跨 >2 GiB 偏移 Seek、预读与 GCM 损坏自愈）。
 
-- [ ] `HttpChunkSource`：按 chunk 边界发 `Range`，预读下一个 chunk（缓冲 2~3 块）
-- [ ] 播放中异步写缓存（密文原样落盘，写完的块登记位图）
-- [ ] seek：目标 us → chunk index → 若缓存无则发 Range
-- [ ] 断点续传/缓存完整性校验（GCM tag 天然可校验）
-- [ ] 与 M2 共用 Extractor：DataSource 抽象切换数据源即可
+**目标**：不落地整文件，边下边播，拖动走 Range（缓存元数据存储采用 SQLite + Room）。
 
-**验收**：局域网下从头播 1GB 视频，首帧 < 1s，拖动到任意位置 < 500ms 起播（局域网）。
+- [x] SQLite + Room 缓存存储层（`EavDatabase`：`cached_media` + `cached_chunk` 外键表，`RoomMediaCacheStore`：内存 `BitSet` 热命中 + 稀疏密文落盘 + Room 事务登记 + 缓存丢失自愈）
+- [x] `ChunkSource` 抽象（`FileChunkSource` / `HttpChunkSource`）与 `EavDataSource` 解耦，与 M2 零改动共用 `EavExtractor`
+- [x] `ApiClient.readDataRange` + `HttpChunkSource`：按 chunk 边界发 `Range`，预读后续 2 块（缓冲 2~3 块），Seek 时取消过期预读
+- [x] 播放中异步写缓存（密文按原偏移落盘 + Room 登记 `cached_chunk`）与 GCM tag 损坏自动失效回源重拉
+- [x] 单 Activity 纯 Compose 接入（`ConsoleScreen` 远程媒体库列表与实时 Room 缓存进度、`PlayerScreen` 远程流式起播与缓存状态标签）
+- [x] JVM 单测（`RoomMediaCacheStoreTest` 2 个 + `HttpChunkSourceTest` 5 个，真实 SQLite + Room，含 4.86 GB 婚礼视频跨 2 GiB 偏移 Range Seek 对账）
+- [x] 真机局域网端到端实测验收（`NX888J`，4.86 GB 视频起播、全片任意拖动与 Room 缓存全部通过）
+
+**验收**：局域网下从头播 1GB+ 视频，首帧 < 1s，拖动到任意位置 < 500ms 起播（局域网）。
 
 ---
 
@@ -207,4 +220,4 @@ M0 ─▶ M1a ─▶ M1b ─▶ M1d
                       M5（可选增强）
 ```
 
-**当前进度**：M2（本地文件播放）已验收完成；下一步进入 M3（流式播放 + 边下边写缓存）。
+**当前进度**：M3（流式播放 + SQLite/Room 密文块缓存）已完成真机验收与正式部署；下一步进入 M4（离线缓存回放 / LRU 淘汰 / Keystore TEE X25519 / 正式媒体库 UI）。
