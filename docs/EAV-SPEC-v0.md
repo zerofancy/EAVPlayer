@@ -39,6 +39,8 @@ EAV（Encrypted A/V）是一个单用户私有云媒体方案，覆盖视频、�
 content key Kc（每文件 32B 随机）
   ├─ AES-256-GCM 加密所有 chunk
   ├─ HKDF 派生头部 MAC 密钥 Kh
+  ├─ HKDF 派生内嵌封面密钥 K_cover（M4）
+  ├─ HKDF 派生进度预览包密钥 K_preview（M4）
   └─ 静态存储：AES-256-GCM(masterKey, Kc)，master.key 在服务端 data 目录
 ```
 
@@ -57,7 +59,7 @@ content key Kc（每文件 32B 随机）
 实现要点：
 - X25519 使用 BouncyCastle 轻量级 API，保证 JVM/Android 行为一致；
 - nonce = `base_nonce XOR I2OSP(0, 12)`（单次封装，seq=0）；
-- 客户端 Decap 参数化：`openEnvelope(..., decap = ...)`，M4 可把 DH 换进 Android Keystore；
+- 客户端 Decap 参数化：`openEnvelope(..., decap = ...)`，M4 通过 `Hpke.decapFromDh` 把 X25519 DH 放进 Android Keystore TEE；
 - 验证：RFC 9180 Appendix A.1 官方测试向量（`HpkeRfc9180Test`）。
 
 ### 1.2 头部 MAC 密钥派生
@@ -81,7 +83,7 @@ MAC = HMAC-SHA256(Kh, headerBytes[0, headerSize - 32])
 │ 固定前缀（48 字节）                                       │
 │ 0   4  magic "EAV1"                                     │
 │ 4   1  version = 0                                      │
-│ 5   1  flags  bit0=HAS_VIDEO bit1=HAS_AUDIO bit2=BLOB   │
+│ 5   1  flags  bit0=HAS_VIDEO bit1=HAS_AUDIO bit2=BLOB bit3=HAS_COVER │
 │ 6   2  reserved = 0                                     │
 │ 8   16 fileUuid（随机 16B，= 服务端文件 id 的原始字节）      │
 │ 24  4  headerSize（含 MAC 的头总长）                       │
@@ -109,8 +111,15 @@ MAC = HMAC-SHA256(Kh, headerBytes[0, headerSize - 32])
 │  8  4  size（密文长度，含 16B GCM tag）                    │
 │ 12  8  startUs（块内最小展示时间，微秒；blob=0）             │
 ├────────────────────────────────────────────────────────┤
+│ 可选内嵌封面记录（仅当 flags bit3=HAS_COVER 置位，定长 16B）│
+│  0  8  coverOffset（封面密文在文件中的绝对偏移）            │
+│  8  4  coverSize（封面密文长度，含 12B nonce + 16B tag）   │
+│ 12  1  coverMime（0=JPEG 1=PNG 2=WEBP）                  │
+│ 13  3  reserved = 0                                      │
+├────────────────────────────────────────────────────────┤
 │ MAC（32 字节）：HMAC-SHA256(Kh, 前面所有字节)               │
 ├────────────────────────────────────────────────────────┤
+│ [可选：封面密文（nonce(12) ‖ AES-GCM(K_cover, cover)）]    │
 │ chunk 0 密文 ‖ chunk 1 密文 ‖ …                          │
 └────────────────────────────────────────────────────────┘
 ```
@@ -141,6 +150,37 @@ payload 保持原编码访问单元（不解码不重编码）：
 - **H.264 / H.265**：Annex-B 起始码分隔 NALU（`00 00 00 01 || nalu ...`，remux 入库时将 MP4 中的 AVCC/HVCC 长度前缀转为起始码，与 track `csd` 形态保持一致，解码器可直接消费）；
 - **AAC**：原始帧（与 track `csd` 中的 AudioSpecificConfig 配套）。
 
+### 2.3 内嵌封面加密（M4）
+
+封面图允许来自外部海报或抽帧，为保证 `.eav` 单文件完整自包含而嵌入容器内；无封面时 `FLAG_HAS_COVER=0`，二进制布局与旧版完全一致：
+
+```
+K_cover    = HKDF-Expand(prk = Kc, info = "eav-cover-key" || fileUuid, L = 32)
+aad_cover  = "EAV1-COVER" || fileUuid(16)
+cover_blob = nonce(12B 随机) || AES-256-GCM(K_cover, nonce, aad_cover, coverBytes)
+```
+
+### 2.4 视频进度预览图包（EAVP，独立加密文件，M4）
+
+拖动进度条预览画面所需的抽帧图集不嵌入 `.eav`，而是由服务端预处理打包为单个独立加密文件 `<id>.preview.eavp`，避免拖动过程中持续发起网络请求，并随视频自动缓存（`cacheDir`）或用户保存（`filesDir`）落盘：
+
+```
+明文 EAVP 打包格式（大端）：
+  0   4  magic "EAVP"
+  4   1  version = 0
+  5   3  reserved = 0
+  8   2  frameWidth (u16)
+  10  2  frameHeight (u16)
+  12  4  frameCount (u32)
+  16  16*frameCount  索引表：[timeUs(8) | offset(4) | size(4)]（timeUs 升序）
+  ... 各帧原始 JPEG 字节拼接
+
+整包加密格式：
+  K_preview   = HKDF-Expand(prk = Kc, info = "eav-preview-key" || fileUuid, L = 32)
+  aad_preview = "EAV1-PREVIEW" || fileUuid(16)
+  preview_enc = nonce(12B 随机) || AES-256-GCM(K_preview, nonce, aad_preview, plainEavp)
+```
+
 ---
 
 ## 3. HTTP API（Ktor 服务端）
@@ -152,11 +192,13 @@ payload 保持原编码访问单元（不解码不重编码）：
 | POST | `/api/auth/login` | `{"password":…}` → `{"token":…}`（24h 有效） |
 | PUT | `/api/me/pubkey` | `{"publicKey": base64(32B X25519)}` 注册设备公钥（绑定登录态） |
 | GET | `/api/me/pubkey` | 查询已注册公钥 |
-| GET | `/api/library` | 媒体列表（id/title/kind/size/payloadSize/createdAt） |
-| POST | `/api/ingest` | multipart：`title`、`kind(image\|audio)`、`file`；服务端生成 Kc、加密入库。`video` 返回 400 并引导走 `/api/uploads` 会话上传 |
-| GET | `/api/files/{id}/header` | 明文头二进制（`application/octet-stream`，含 chunk 表与 MAC） |
+| GET | `/api/library` | 媒体列表（id/title/kind/size/payloadSize/createdAt/durationMs/hasCover/hasPreview） |
+| POST | `/api/ingest` | multipart：`title`、`kind(image\|audio)`、`file`、可选 `cover`；服务端生成 Kc、加密入库。`video` 返回 400 并引导走 `/api/uploads` 会话上传 |
+| GET | `/api/files/{id}/header` | 明文头二进制（`application/octet-stream`，含 chunk 表、可选 coverRecord 与 MAC） |
 | GET | `/api/files/{id}/key` | `{"envelope": base64(80B HPKE 信封)}` |
 | GET | `/api/files/{id}/data` | 密文；支持 `Range: bytes=a-b`（单区间，206 + Content-Range；越界 416） |
+| GET | `/api/files/{id}/cover` | 内嵌加密封面切片（从 `.eav` 按 `coverRecord` 偏移直接切片返回，无封面 404） |
+| GET | `/api/files/{id}/preview` | 独立加密进度预览图包（`<id>.preview.eavp`，无预览包 404） |
 
 `{id}` = 容器内 fileUuid 的 hex（32 字符）。
 

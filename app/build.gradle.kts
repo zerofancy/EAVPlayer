@@ -69,6 +69,9 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.ui.compose)
 
+    // 加密封面加载（Coil 3 + 自定义 Fetcher）
+    implementation(libs.coil.compose)
+
     // 本地持久化（SQLite + Room）
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)

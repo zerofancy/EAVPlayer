@@ -1,5 +1,6 @@
 package dev.eav.server
 
+import dev.eav.core.format.CoverInput
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
@@ -102,6 +103,7 @@ fun Application.apiRouting(service: MediaService) = routing {
             var title = ""
             var kind = "image"
             var payload: ByteArray? = null
+            var coverBytes: ByteArray? = null
             val multipart = call.receiveMultipart()
             while (true) {
                 val part = multipart.readPart() ?: break
@@ -111,14 +113,24 @@ fun Application.apiRouting(service: MediaService) = routing {
                         "kind" -> kind = part.value
                         else -> Unit
                     }
-                    is PartData.FileItem -> payload = part.provider().toByteArray()
-                    is PartData.BinaryItem -> payload = part.provider().readByteArray()
-                    is PartData.BinaryChannelItem -> payload = part.provider().toByteArray()
+                    is PartData.FileItem -> {
+                        val bytes = part.provider().toByteArray()
+                        if (part.name == "cover") coverBytes = bytes else payload = bytes
+                    }
+                    is PartData.BinaryItem -> {
+                        val bytes = part.provider().readByteArray()
+                        if (part.name == "cover") coverBytes = bytes else payload = bytes
+                    }
+                    is PartData.BinaryChannelItem -> {
+                        val bytes = part.provider().toByteArray()
+                        if (part.name == "cover") coverBytes = bytes else payload = bytes
+                    }
                 }
                 part.release()
             }
             val bytes = payload ?: throw BadRequestException("missing file part")
-            call.respond(HttpStatusCode.Created, service.ingestBlob(title, kind, bytes).toPublicDto())
+            val cover = coverBytes?.takeIf { it.isNotEmpty() }?.let { CoverInput(it) }
+            call.respond(HttpStatusCode.Created, service.ingestBlob(title, kind, bytes, cover).toPublicDto())
         }
 
         get("/files/{id}/header") {
@@ -144,6 +156,29 @@ fun Application.apiRouting(service: MediaService) = routing {
             call.response.header("Accept-Ranges", "bytes")
             slice.contentRange?.let { call.response.header("Content-Range", it) }
             call.respond(FileSliceContent(slice))
+        }
+
+        get("/files/{id}/cover") {
+            service.requireAuth(call.request.headers["Authorization"])
+            val id = call.parameters["id"] ?: throw BadRequestException("missing id")
+            val (bytes, mime) = service.coverBytes(id)
+            call.response.header("X-Eav-Cover-Mime", mime.mimeType)
+            call.respondBytes(
+                bytes,
+                ContentType.Application.OctetStream,
+                HttpStatusCode.OK,
+            )
+        }
+
+        get("/files/{id}/preview") {
+            service.requireAuth(call.request.headers["Authorization"])
+            val id = call.parameters["id"] ?: throw BadRequestException("missing id")
+            val file = service.previewFile(id)
+            call.respond(
+                FileSliceContent(
+                    MediaService.DataSlice(file, 0L, file.length(), HttpStatusCode.OK, null),
+                ),
+            )
         }
     }
 }

@@ -2,10 +2,13 @@ package dev.eav.server
 
 import dev.eav.core.EavConstants
 import dev.eav.core.crypto.Hpke
+import dev.eav.core.format.CoverInput
+import dev.eav.core.format.CoverMime
 import dev.eav.core.format.EavBlob
 import dev.eav.core.format.EavReader
 import dev.eav.core.format.EavRemux
 import dev.eav.core.hexToBytes
+import dev.eav.core.mp4.Mp4Parser
 import dev.eav.core.toHex
 import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.Serializable
@@ -31,6 +34,9 @@ data class MediaEntry(
     val createdAt: Long,
     /** base64(nonce(12) || AES-256-GCM(masterKey, contentKey)) —— content key 静态加密存储 */
     val wrappedKey: String,
+    val durationMs: Long = 0L,
+    val hasCover: Boolean = false,
+    val hasPreview: Boolean = false,
 )
 
 /** 对外暴露的媒体元数据 DTO（不含服务端内部 wrappedKey）。 */
@@ -42,6 +48,9 @@ data class MediaItemDto(
     val size: Long,
     val payloadSize: Long,
     val createdAt: Long,
+    val durationMs: Long = 0L,
+    val hasCover: Boolean = false,
+    val hasPreview: Boolean = false,
 )
 
 fun MediaEntry.toPublicDto(): MediaItemDto = MediaItemDto(
@@ -51,6 +60,9 @@ fun MediaEntry.toPublicDto(): MediaItemDto = MediaItemDto(
     size = size,
     payloadSize = payloadSize,
     createdAt = createdAt,
+    durationMs = durationMs,
+    hasCover = hasCover,
+    hasPreview = hasPreview,
 )
 
 /**
@@ -123,14 +135,22 @@ class MediaService(val dataDir: File, private val password: String) {
     // 入库（当前为 blob 模式：图片/音频整负载单 chunk；视频 remux 属于 M1）
     // ------------------------------------------------------------------
 
-    fun ingestBlob(title: String, kind: String, payload: ByteArray): MediaEntry =
-        ingestStream(title, kind, payload.size.toLong(), payload.inputStream())
+    fun ingestBlob(title: String, kind: String, payload: ByteArray, cover: CoverInput? = null): MediaEntry {
+        val effectiveCover = cover ?: if (kind == "image") MediaPreprocessor.generateImageCover(payload) else null
+        return ingestStream(title, kind, payload.size.toLong(), payload.inputStream(), effectiveCover)
+    }
 
     /**
      * 流式入库：边读边加密写盘，内存 O(缓冲区)，可承受 GB 级负载。
      * 上传基建（UploadService.complete）与小文件 multipart 入口共用此管线。
      */
-    fun ingestStream(title: String, kind: String, payloadSize: Long, input: InputStream): MediaEntry {
+    fun ingestStream(
+        title: String,
+        kind: String,
+        payloadSize: Long,
+        input: InputStream,
+        cover: CoverInput? = null,
+    ): MediaEntry {
         if (kind !in SUPPORTED_KINDS) throw BadRequestException("kind must be one of $SUPPORTED_KINDS")
         if (kind == "video") {
             throw ApiException(HttpStatusCode.BadRequest, "视频请走 /api/uploads 会话上传（大文件断点续传）或 eav-cli")
@@ -144,7 +164,7 @@ class MediaService(val dataDir: File, private val password: String) {
         val id = uuid.toHex()
         val file = File(mediaDir, "$id.eav")
         FileOutputStream(file).use { out ->
-            EavBlob.encryptStream(contentKey, uuid, chunkSalt, EavConstants.FLAG_BLOB, payloadSize, input, out)
+            EavBlob.encryptStream(contentKey, uuid, chunkSalt, EavConstants.FLAG_BLOB, payloadSize, input, out, cover = cover)
         }
 
         val entry = MediaEntry(
@@ -155,6 +175,8 @@ class MediaService(val dataDir: File, private val password: String) {
             payloadSize = payloadSize,
             createdAt = System.currentTimeMillis(),
             wrappedKey = wrapKey(contentKey),
+            hasCover = cover != null,
+            hasPreview = false,
         )
         entries[id] = entry
         saveLibrary()
@@ -162,19 +184,38 @@ class MediaService(val dataDir: File, private val password: String) {
     }
 
     /**
-     * 视频入库（M1c）：MP4 remux —— 按 GOP 切 chunk、提取 csd、逐块加密，不重编码。
-     * 输入须为可 seek 的文件（上传暂存 .part / CLI 输入路径）。
+     * 视频入库（M1c + M4）：
+     * - MP4 remux（按 GOP 切 chunk、提取 csd、逐块加密，不重编码）；
+     * - 封面图嵌入 `.eav`（支持自定义封面，未传时自动抽取视频帧）；
+     * - 独立预处理生成加密进度预览图包 `<id>.preview.eavp`。
      */
-    fun ingestVideoFile(title: String, originalSize: Long, mp4: File): MediaEntry {
+    fun ingestVideoFile(
+        title: String,
+        originalSize: Long,
+        mp4: File,
+        cover: CoverInput? = null,
+    ): MediaEntry {
         if (!mp4.exists()) throw BadRequestException("mp4 not found: $mp4")
         val uuid = randomBytes(16)
         val contentKey = randomBytes(32)
         val chunkSalt = random.nextInt()
 
+        val doc = Mp4Parser.parse(mp4)
+        val durationMs = (doc.tracks.maxOfOrNull { it.durationUs } ?: 0L) / 1000L
+        val effectiveCover = cover ?: MediaPreprocessor.extractVideoCover(mp4, durationMs)
+
         val id = uuid.toHex()
         val file = File(mediaDir, "$id.eav")
         FileOutputStream(file).use { out ->
-            EavRemux.mux(mp4, contentKey, uuid, chunkSalt, out)
+            EavRemux.mux(doc, mp4, contentKey, uuid, chunkSalt, out, cover = effectiveCover)
+        }
+
+        val previewEncrypted = MediaPreprocessor.generateVideoPreviewPack(mp4, durationMs, contentKey, uuid)
+        val hasPreview = if (previewEncrypted != null) {
+            File(mediaDir, "$id.preview.eavp").writeBytes(previewEncrypted)
+            true
+        } else {
+            false
         }
 
         val entry = MediaEntry(
@@ -185,6 +226,9 @@ class MediaService(val dataDir: File, private val password: String) {
             payloadSize = originalSize,
             createdAt = System.currentTimeMillis(),
             wrappedKey = wrapKey(contentKey),
+            durationMs = durationMs,
+            hasCover = effectiveCover != null,
+            hasPreview = hasPreview,
         )
         entries[id] = entry
         saveLibrary()
@@ -214,6 +258,27 @@ class MediaService(val dataDir: File, private val password: String) {
             raf.readFully(all)
             return all
         }
+    }
+
+    /** 读取内嵌在 `.eav` 中的加密封面切片（直接按 header.coverRecord 偏移读密文，服务端不解密）。 */
+    fun coverBytes(id: String): Pair<ByteArray, CoverMime> {
+        val file = mediaFile(id)
+        val header = EavReader.parse(headerBytes(id))
+        val cover = header.cover ?: throw NotFoundException("no cover embedded for $id")
+        val bytes = ByteArray(cover.size)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(cover.offset)
+            raf.readFully(bytes)
+        }
+        return bytes to cover.mime
+    }
+
+    /** 获取视频进度预览图加密包 `<id>.preview.eavp`。 */
+    fun previewFile(id: String): File {
+        if (!ID_REGEX.matches(id)) throw BadRequestException("bad file id")
+        val file = File(mediaDir, "$id.preview.eavp")
+        if (!file.exists()) throw NotFoundException("no preview pack for $id")
+        return file
     }
 
     /** 用注册的客户端公钥 HPKE 封装 content key 下发。info/aad 均绑定 fileUuid。 */

@@ -42,6 +42,93 @@ class ChunkEntry(
     val startUs: Long,
 )
 
+/** 内嵌封面图 MIME 类型（占 1 字节，存于明文头 coverRecord）。 */
+enum class CoverMime(val id: Int, val mimeType: String) {
+    JPEG(0, "image/jpeg"),
+    PNG(1, "image/png"),
+    WEBP(2, "image/webp");
+
+    companion object {
+        fun fromId(id: Int): CoverMime = entries.firstOrNull { it.id == id }
+            ?: throw EavFormatException("unsupported cover mime id: $id")
+
+        fun detect(bytes: ByteArray): CoverMime = when {
+            bytes.size >= 8 &&
+                bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4e.toByte() && bytes[3] == 0x47.toByte() -> PNG
+            bytes.size >= 12 &&
+                bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+                bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+                bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte() -> WEBP
+            else -> JPEG
+        }
+    }
+}
+
+/** 明文头中的内嵌封面定位记录（16B：offset(8) + size(4) + mime(1) + reserved(3)）。 */
+data class CoverEntry(
+    val offset: Long,
+    val size: Int,
+    val mime: CoverMime,
+)
+
+/** 封装入库时的封面明文输入。 */
+class CoverInput(
+    val bytes: ByteArray,
+    val mime: CoverMime = CoverMime.detect(bytes),
+)
+
+/**
+ * 内嵌封面加解密工具：
+ * 密文格式 = `nonce(12) || AES-256-GCM(K_cover, nonce, aad = "EAV1-COVER" || fileUuid, coverBytes)`。
+ */
+object EavCover {
+    const val NONCE_SIZE = 12
+    const val OVERHEAD = NONCE_SIZE + 16 // 12B nonce + 16B GCM tag
+
+    fun encrypt(
+        contentKey: ByteArray,
+        fileUuid: ByteArray,
+        coverBytes: ByteArray,
+        nonce: ByteArray = ByteArray(NONCE_SIZE).also { java.security.SecureRandom().nextBytes(it) },
+    ): ByteArray {
+        require(fileUuid.size == 16) { "fileUuid must be 16 bytes" }
+        require(nonce.size == NONCE_SIZE) { "nonce must be $NONCE_SIZE bytes" }
+        val key = EavConstants.coverKey(contentKey, fileUuid)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(key, "AES"),
+            javax.crypto.spec.GCMParameterSpec(128, nonce),
+        )
+        cipher.updateAAD(EavConstants.coverAad(fileUuid))
+        return nonce + cipher.doFinal(coverBytes)
+    }
+
+    fun decrypt(
+        contentKey: ByteArray,
+        fileUuid: ByteArray,
+        encryptedCover: ByteArray,
+    ): ByteArray {
+        require(fileUuid.size == 16) { "fileUuid must be 16 bytes" }
+        if (encryptedCover.size < OVERHEAD) {
+            throw EavFormatException("encrypted cover too short: ${encryptedCover.size}")
+        }
+        val nonce = encryptedCover.copyOfRange(0, NONCE_SIZE)
+        val ct = encryptedCover.copyOfRange(NONCE_SIZE, encryptedCover.size)
+        val key = EavConstants.coverKey(contentKey, fileUuid)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.DECRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(key, "AES"),
+            javax.crypto.spec.GCMParameterSpec(128, nonce),
+        )
+        cipher.updateAAD(EavConstants.coverAad(fileUuid))
+        return cipher.doFinal(ct)
+    }
+}
+
 /**
  * EAV 明文头（不含 chunk 数据）。
  * [headerSize] 由 writer/reader 填充，其余字段由调用方给出。
@@ -54,8 +141,10 @@ class EavHeader(
     val tracks: List<TrackMeta>,
     val chunks: List<ChunkEntry>,
     val headerSize: Int = 0,
+    val cover: CoverEntry? = null,
 ) {
     val isBlob: Boolean get() = flags and EavConstants.FLAG_BLOB != 0
+    val hasCover: Boolean get() = cover != null
 }
 
 class EavFormatException(message: String) : Exception(message)
@@ -87,13 +176,19 @@ object EavWriter {
         val trackBytes = header.tracks.map { serializeTrack(it) }
         val tracksSize = trackBytes.sumOf { it.size }
         val tableSize = header.chunks.size * EavConstants.CHUNK_ENTRY_SIZE
-        val headerSize = EavConstants.PREFIX_SIZE + tracksSize + tableSize + EavConstants.MAC_SIZE
+        val coverRecordSize = if (header.cover != null) EavConstants.COVER_RECORD_SIZE else 0
+        val effectiveFlags = if (header.cover != null) {
+            header.flags or EavConstants.FLAG_HAS_COVER
+        } else {
+            header.flags and EavConstants.FLAG_HAS_COVER.inv()
+        }
+        val headerSize = EavConstants.PREFIX_SIZE + tracksSize + tableSize + coverRecordSize + EavConstants.MAC_SIZE
 
         val buf = ByteBuffer.allocate(headerSize).order(BIG_ENDIAN)
         // ---- 固定前缀 ----
         buf.put(EavConstants.MAGIC)
         buf.put(EavConstants.VERSION.toByte())
-        buf.put(header.flags.toByte())
+        buf.put(effectiveFlags.toByte())
         buf.putShort(0) // reserved
         buf.put(header.fileUuid)
         buf.putInt(headerSize)
@@ -109,6 +204,14 @@ object EavWriter {
             buf.putLong(c.offset)
             buf.putInt(c.size)
             buf.putLong(c.startUs)
+        }
+        // ---- 可选内嵌封面记录 ----
+        header.cover?.let { cover ->
+            buf.putLong(cover.offset)
+            buf.putInt(cover.size)
+            buf.put(cover.mime.id.toByte())
+            buf.put(0)
+            buf.putShort(0)
         }
         // ---- MAC ----
         val bodyLen = buf.position()
@@ -208,7 +311,30 @@ object EavReader {
             if (size < 16) throw EavFormatException("chunk size < GCM tag: $size")
             chunks += ChunkEntry(offset, size, startUs)
         }
-        return EavHeader(prefix.flags, prefix.fileUuid, prefix.chunkSalt, prefix.totalDurationUs, tracks, chunks, prefix.headerSize)
+        val cover = if (prefix.flags and EavConstants.FLAG_HAS_COVER != 0) {
+            if (b.remaining() < EavConstants.COVER_RECORD_SIZE) {
+                throw EavFormatException("header truncated: missing cover record")
+            }
+            val offset = b.long
+            val size = b.int
+            val mime = CoverMime.fromId(b.get().toInt() and 0xff)
+            b.get() // reserved
+            b.getShort() // reserved
+            if (size < EavCover.OVERHEAD) throw EavFormatException("cover size too small: $size")
+            CoverEntry(offset, size, mime)
+        } else {
+            null
+        }
+        return EavHeader(
+            flags = prefix.flags,
+            fileUuid = prefix.fileUuid,
+            chunkSalt = prefix.chunkSalt,
+            totalDurationUs = prefix.totalDurationUs,
+            tracks = tracks,
+            chunks = chunks,
+            headerSize = prefix.headerSize,
+            cover = cover,
+        )
     }
 
     /**
@@ -315,14 +441,15 @@ object EavBlob {
         chunkSalt: Int,
         flags: Int,
         payload: ByteArray,
+        cover: CoverInput? = null,
     ): ByteArray {
-        val out = java.io.ByteArrayOutputStream(payload.size + 4096)
-        encryptStream(contentKey, fileUuid, chunkSalt, flags, payload.size.toLong(), payload.inputStream(), out)
+        val out = java.io.ByteArrayOutputStream(payload.size + (cover?.bytes?.size ?: 0) + 4096)
+        encryptStream(contentKey, fileUuid, chunkSalt, flags, payload.size.toLong(), payload.inputStream(), out, cover)
         return out.toByteArray()
     }
 
     /**
-     * 流式封装：先写定长头（密文长度由 payloadSize 推出），再边读边加密写出。
+     * 流式封装：先写定长头（密文长度由 payloadSize 推出），再可选写内嵌封面密文，最后边读边加密写出负载。
      * 内存占用 O(缓冲区)，可处理 GB 级负载；输入字节数必须与 [payloadSize] 精确一致。
      */
     fun encryptStream(
@@ -333,6 +460,7 @@ object EavBlob {
         payloadSize: Long,
         input: java.io.InputStream,
         output: java.io.OutputStream,
+        cover: CoverInput? = null,
     ) {
         require(payloadSize >= 0) { "payloadSize must be >= 0" }
         // chunk 表 size 字段为 u32，Kotlin 侧用 Int 存储 → blob 负载上限 2GiB-16（图片/音频远够；
@@ -340,17 +468,33 @@ object EavBlob {
         require(payloadSize <= Int.MAX_VALUE - 16L) { "blob payload too large: $payloadSize" }
         val cipherEngine = ChunkCipher(contentKey, fileUuid, chunkSalt)
         val ciphertextSize = (payloadSize + 16).toInt() // AES-GCM tag
-        // 头大小与 chunk 表项内容无关（表项定长），两次构建得到相同 headerSize
+        val encryptedCover = cover?.let { EavCover.encrypt(contentKey, fileUuid, it.bytes) }
+        val probeCoverEntry = if (cover != null && encryptedCover != null) {
+            CoverEntry(0L, encryptedCover.size, cover.mime)
+        } else {
+            null
+        }
+        // 头大小与表项内容无关（表项定长），两次构建得到相同 headerSize
         val probe = EavWriter.buildHeader(
-            EavHeader(flags, fileUuid, chunkSalt, 0, emptyList(), listOf(ChunkEntry(0, ciphertextSize, 0))),
+            EavHeader(flags, fileUuid, chunkSalt, 0, emptyList(), listOf(ChunkEntry(0, ciphertextSize, 0)), cover = probeCoverEntry),
             contentKey,
         )
+        val coverOffset = probe.size.toLong()
+        val coverEntry = if (cover != null && encryptedCover != null) {
+            CoverEntry(coverOffset, encryptedCover.size, cover.mime)
+        } else {
+            null
+        }
+        val chunk0Offset = coverOffset + (encryptedCover?.size?.toLong() ?: 0L)
         val header = EavWriter.buildHeader(
-            EavHeader(flags, fileUuid, chunkSalt, 0, emptyList(), listOf(ChunkEntry(probe.size.toLong(), ciphertextSize, 0))),
+            EavHeader(flags, fileUuid, chunkSalt, 0, emptyList(), listOf(ChunkEntry(chunk0Offset, ciphertextSize, 0)), cover = coverEntry),
             contentKey,
         )
         check(header.size == probe.size)
         output.write(header)
+        if (encryptedCover != null) {
+            output.write(encryptedCover)
+        }
 
         val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(

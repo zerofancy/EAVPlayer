@@ -36,6 +36,9 @@ data class MediaItem(
     val size: Long,
     val payloadSize: Long,
     val createdAt: Long,
+    val durationMs: Long = 0L,
+    val hasCover: Boolean = false,
+    val hasPreview: Boolean = false,
 )
 
 @Serializable
@@ -129,6 +132,26 @@ class ApiClient internal constructor(
             header(HttpHeaders.Authorization, "Bearer $token")
         }
         if (resp.status != HttpStatusCode.OK) fail("data", resp)
+        return resp.body<ByteArray>()
+    }
+
+    /** 拉取内嵌在 `.eav` 中的加密封面切片（无封面返回 null）。 */
+    suspend fun readCover(token: String, id: String): ByteArray? {
+        val resp: HttpResponse = http.get("$baseUrl/api/files/$id/cover") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        if (resp.status == HttpStatusCode.NotFound) return null
+        if (resp.status != HttpStatusCode.OK) fail("cover", resp)
+        return resp.body<ByteArray>()
+    }
+
+    /** 拉取独立加密的视频进度预览图包（无预览包返回 null）。 */
+    suspend fun readPreviewPack(token: String, id: String): ByteArray? {
+        val resp: HttpResponse = http.get("$baseUrl/api/files/$id/preview") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        if (resp.status == HttpStatusCode.NotFound) return null
+        if (resp.status != HttpStatusCode.OK) fail("preview", resp)
         return resp.body<ByteArray>()
     }
 

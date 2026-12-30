@@ -22,6 +22,18 @@ interface EavCacheDao {
     @Query("SELECT * FROM cached_media ORDER BY lastAccessedAt DESC")
     fun observeAllMedia(): Flow<List<CachedMediaEntity>>
 
+    @Query("SELECT * FROM cached_media WHERE storageTier = :tier ORDER BY lastAccessedAt DESC")
+    fun observeMediaByTier(tier: String): Flow<List<CachedMediaEntity>>
+
+    @Query("SELECT * FROM cached_media WHERE storageTier = 'AUTO_CACHE' ORDER BY lastAccessedAt ASC")
+    suspend fun getAutoCacheLruCandidates(): List<CachedMediaEntity>
+
+    @Query("SELECT COALESCE(SUM(cachedBytes), 0) FROM cached_media WHERE storageTier = :tier")
+    suspend fun sumCachedBytesByTier(tier: String): Long
+
+    @Query("SELECT COALESCE(SUM(cachedBytes), 0) FROM cached_media WHERE storageTier = :tier")
+    fun observeCachedBytesByTier(tier: String): Flow<Long>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertMediaIgnore(entity: CachedMediaEntity): Long
 
@@ -31,7 +43,9 @@ interface EavCacheDao {
         SET title = :title,
             kind = :kind,
             totalSize = CASE WHEN :totalSize > 0 THEN :totalSize ELSE totalSize END,
-            cacheFilePath = :cacheFilePath,
+            durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END,
+            hasCover = CASE WHEN :hasCover != 0 THEN 1 ELSE hasCover END,
+            hasPreview = CASE WHEN :hasPreview != 0 THEN 1 ELSE hasPreview END,
             lastAccessedAt = :now,
             updatedAt = :now
         WHERE mediaId = :mediaId
@@ -42,6 +56,24 @@ interface EavCacheDao {
         title: String,
         kind: String,
         totalSize: Long,
+        durationMs: Long,
+        hasCover: Boolean,
+        hasPreview: Boolean,
+        now: Long,
+    )
+
+    @Query(
+        """
+        UPDATE cached_media
+        SET storageTier = :storageTier,
+            cacheFilePath = :cacheFilePath,
+            updatedAt = :now
+        WHERE mediaId = :mediaId
+        """,
+    )
+    suspend fun updateStorageTierAndPath(
+        mediaId: String,
+        storageTier: String,
         cacheFilePath: String,
         now: Long,
     )
@@ -64,6 +96,9 @@ interface EavCacheDao {
 
     @Query("UPDATE cached_media SET envelopeBase64 = :envelopeBase64, updatedAt = :now WHERE mediaId = :mediaId")
     suspend fun saveEnvelope(mediaId: String, envelopeBase64: String, now: Long)
+
+    @Query("UPDATE cached_media SET previewCached = :previewCached, updatedAt = :now WHERE mediaId = :mediaId")
+    suspend fun updatePreviewCached(mediaId: String, previewCached: Boolean, now: Long)
 
     @Query("UPDATE cached_media SET lastAccessedAt = :now WHERE mediaId = :mediaId")
     suspend fun touchMedia(mediaId: String, now: Long)
@@ -101,14 +136,17 @@ interface EavCacheDao {
     )
     suspend fun updateCacheStats(mediaId: String, cachedChunks: Int, cachedBytes: Long, now: Long)
 
-    /** 幂等登记媒体行（若已存在则保留缓存统计与信封，仅刷新标题/路径/访问时间）。 */
+    /** 幂等登记媒体行（若已存在则保留其 storageTier / 缓存统计与信封，仅刷新元信息与访问时间）。 */
     @Transaction
     suspend fun ensureMedia(
         mediaId: String,
         title: String,
         kind: String,
         totalSize: Long,
-        cacheFilePath: String,
+        defaultCacheFilePath: String,
+        durationMs: Long,
+        hasCover: Boolean,
+        hasPreview: Boolean,
         now: Long,
     ) {
         val inserted = insertMediaIgnore(
@@ -123,13 +161,27 @@ interface EavCacheDao {
                 cachedBytes = 0L,
                 headerCached = false,
                 envelopeBase64 = null,
-                cacheFilePath = cacheFilePath,
+                cacheFilePath = defaultCacheFilePath,
                 lastAccessedAt = now,
                 updatedAt = now,
+                durationMs = durationMs,
+                storageTier = CachedMediaEntity.STORAGE_TIER_AUTO_CACHE,
+                previewCached = false,
+                hasCover = hasCover,
+                hasPreview = hasPreview,
             ),
         )
         if (inserted == -1L) {
-            updateMediaMetadata(mediaId, title, kind, totalSize, cacheFilePath, now)
+            updateMediaMetadata(
+                mediaId = mediaId,
+                title = title,
+                kind = kind,
+                totalSize = totalSize,
+                durationMs = durationMs,
+                hasCover = hasCover,
+                hasPreview = hasPreview,
+                now = now,
+            )
         }
     }
 
@@ -170,6 +222,7 @@ interface EavCacheDao {
     suspend fun resetMediaCache(mediaId: String, now: Long) {
         deleteAllChunks(mediaId)
         clearHeaderCached(mediaId, now)
+        updatePreviewCached(mediaId, false, now)
         updateCacheStats(mediaId, 0, 0L, now)
     }
 }

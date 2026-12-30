@@ -43,9 +43,10 @@ object EavRemux {
         fileUuid: ByteArray,
         chunkSalt: Int,
         output: OutputStream,
+        cover: CoverInput? = null,
     ): RemuxStats {
         val doc = Mp4Parser.parse(mp4)
-        return mux(doc, mp4, contentKey, fileUuid, chunkSalt, output)
+        return mux(doc, mp4, contentKey, fileUuid, chunkSalt, output, cover)
     }
 
     fun mux(
@@ -55,6 +56,7 @@ object EavRemux {
         fileUuid: ByteArray,
         chunkSalt: Int,
         output: OutputStream,
+        cover: CoverInput? = null,
     ): RemuxStats {
         require(fileUuid.size == 16) { "file uuid must be 16 bytes" }
 
@@ -145,22 +147,28 @@ object EavRemux {
             }
         }
 
-        // ---- 4. 头部（offset 依赖 headerSize，两次构建定长一致）----
+        // ---- 4. 头部（offset 依赖 headerSize 与可选内嵌封面，两次构建定长一致）----
         var flags = 0
         if (doc.video != null) flags = flags or EavConstants.FLAG_HAS_VIDEO
         if (doc.audio != null) flags = flags or EavConstants.FLAG_HAS_AUDIO
+        val encryptedCover = cover?.let { EavCover.encrypt(contentKey, fileUuid, it.bytes) }
         val trackMetas = doc.tracks.map { it.toTrackMeta() }
         val totalDurationUs = doc.tracks.maxOf { it.durationUs }
 
         fun buildHeader(headerSize: Long): ByteArray {
+            val coverEntry = if (cover != null && encryptedCover != null) {
+                CoverEntry(headerSize, encryptedCover.size, cover.mime)
+            } else {
+                null
+            }
             val entries = ArrayList<ChunkEntry>(groups.size)
-            var offset = headerSize
+            var offset = headerSize + (encryptedCover?.size?.toLong() ?: 0L)
             for (i in groups.indices) {
                 entries += ChunkEntry(offset, plainSizes[i] + 16, chunkStarts[i])
                 offset += plainSizes[i] + 16
             }
             return EavWriter.buildHeader(
-                EavHeader(flags, fileUuid, chunkSalt, totalDurationUs, trackMetas, entries),
+                EavHeader(flags, fileUuid, chunkSalt, totalDurationUs, trackMetas, entries, cover = coverEntry),
                 contentKey,
             )
         }
@@ -168,8 +176,11 @@ object EavRemux {
         val header = buildHeader(probe.size.toLong())
         check(header.size == probe.size)
 
-        // ---- 5. 写出：头 + 逐块加密 ----
+        // ---- 5. 写出：头 + 可选内嵌封面 + 逐块加密 ----
         output.write(header)
+        if (encryptedCover != null) {
+            output.write(encryptedCover)
+        }
         val cipher = ChunkCipher(contentKey, fileUuid, chunkSalt)
         var videoSamples = 0
         var audioSamples = 0
@@ -202,7 +213,9 @@ object EavRemux {
             keyframeChunks = keyframeChunks,
             durationUs = totalDurationUs,
             headerSize = header.size,
-            outputBytes = header.size.toLong() + groups.indices.sumOf { plainSizes[it].toLong() + 16 },
+            outputBytes = header.size.toLong() +
+                (encryptedCover?.size?.toLong() ?: 0L) +
+                groups.indices.sumOf { plainSizes[it].toLong() + 16 },
         )
     }
 

@@ -16,6 +16,7 @@ compose-bom = "2026.12.00"
 media3 = "1.11.1"
 room = "2.8.5"
 sqlite = "2.7.1"
+coil = "3.3.0"
 
 [libraries]
 # 核心 / 通用
@@ -60,6 +61,9 @@ androidx-room-runtime = { module = "androidx.room:room-runtime", version.ref = "
 androidx-room-ktx = { module = "androidx.room:room-ktx", version.ref = "room" }
 androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref = "room" }
 androidx-sqlite-bundled-jvm = { module = "androidx.sqlite:sqlite-bundled-jvm", version.ref = "sqlite" }
+
+# 图片加载（Coil 3 核心，不引入 OkHttp）
+coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

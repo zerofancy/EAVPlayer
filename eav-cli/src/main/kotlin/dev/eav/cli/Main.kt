@@ -3,7 +3,9 @@ package dev.eav.cli
 import dev.eav.core.EavConstants
 import dev.eav.core.crypto.ChunkCipher
 import dev.eav.core.crypto.Hpke
+import dev.eav.core.format.CoverInput
 import dev.eav.core.format.EavBlob
+import dev.eav.core.format.EavCover
 import dev.eav.core.format.EavReader
 import dev.eav.core.format.EavRemux
 import dev.eav.core.toHex
@@ -40,9 +42,10 @@ EAV CLI
   keygen  [--out pair.json]
       生成 X25519 密钥对（模拟 Android 客户端的设备密钥）
 
-  encrypt --in <file> --out <file.eav> [--kind image|audio|video]
+  encrypt --in <file> --out <file.eav> [--kind image|audio|video] [--cover <image>]
       image|audio：整体负载封装为单 chunk 的 EAV 文件
       video：MP4 remux（按 GOP 切 chunk、提取 csd，不重编码）
+      --cover：可选，嵌入加密封面图（JPEG/PNG/WEBP）
       同时写出 <file.eav.key>（content key 十六进制，供 inspect 验证）
 
   inspect <file.eav> [--keyfile <file.eav.key>]
@@ -77,6 +80,12 @@ private fun encrypt(args: List<String>) {
     val input = File(flagValue(args, "--in"))
     val output = File(flagValue(args, "--out"))
     val kind = flagValue(args, "--kind", "image")
+    val coverPath = args.indexOf("--cover").takeIf { it >= 0 && it + 1 < args.size }?.let { args[it + 1] }
+    val cover = coverPath?.let { p ->
+        val f = File(p)
+        require(f.exists()) { "cover file not found: $f" }
+        CoverInput(f.readBytes())
+    }
     require(kind in setOf("image", "audio", "video")) { "--kind must be image|audio|video" }
 
     val contentKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -85,9 +94,9 @@ private fun encrypt(args: List<String>) {
 
     when (kind) {
         "video" -> {
-            // M1c：MP4 remux —— 不重编码，按 GOP 切 chunk 逐块加密
+            // M1c/M4：MP4 remux —— 不重编码，按 GOP 切 chunk 逐块加密，可选内嵌封面
             val stats = java.io.FileOutputStream(output).use { out ->
-                EavRemux.mux(input, contentKey, uuid, salt, out)
+                EavRemux.mux(input, contentKey, uuid, salt, out, cover = cover)
             }
             println("wrote ${output.path} (${stats.outputBytes} bytes from ${input.length()})")
             println("tracks=${stats.tracks} chunks=${stats.chunks} " +
@@ -96,10 +105,13 @@ private fun encrypt(args: List<String>) {
         }
         else -> {
             val payload = input.readBytes()
-            val fileBytes = EavBlob.encrypt(contentKey, uuid, salt, EavConstants.FLAG_BLOB, payload)
+            val fileBytes = EavBlob.encrypt(contentKey, uuid, salt, EavConstants.FLAG_BLOB, payload, cover = cover)
             output.writeBytes(fileBytes)
             println("wrote ${output.path} (${fileBytes.size} bytes, ${payload.size} -> +16 tag)")
         }
+    }
+    if (cover != null) {
+        println("cover       = embedded (${cover.mime.mimeType}, ${cover.bytes.size} bytes)")
     }
     File(output.path + ".key").writeText(contentKey.toHex())
     println("content key -> ${output.path}.key")
@@ -126,6 +138,11 @@ private fun inspect(args: List<String>) {
         val contentKey = keyFile.readText().trim().hexToBytesLocal()
         val header = EavReader.parseAndVerify(bytes, contentKey)
         println("header MAC : OK")
+        header.cover?.let { c ->
+            val encCover = bytes.copyOfRange(c.offset.toInt(), c.offset.toInt() + c.size)
+            val plainCover = EavCover.decrypt(contentKey, header.fileUuid, encCover)
+            println("cover      : ${c.mime.mimeType}, offset=${c.offset}, encSize=${c.size}, plainSize=${plainCover.size} (GCM OK)")
+        }
         header.chunks.forEachIndexed { i, c ->
             println("  chunk[$i] offset=${c.offset} size=${c.size} startUs=${c.startUs}")
         }

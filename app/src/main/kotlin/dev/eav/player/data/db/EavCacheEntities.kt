@@ -1,15 +1,17 @@
 package dev.eav.player.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * 本地密文缓存媒体元信息表（SQLite + Room）。
+ * 本地密文缓存/保存媒体元信息表（SQLite + Room，Schema v2）。
  *
- * 磁盘上的 `cacheFilePath` 按原 `.eav` 容器绝对偏移存放明文头与各密文 chunk，
- * 本表记录整体缓存进度、HPKE 信封（密文形态，仍受设备私钥保护）与最近访问时间（供 M4 LRU 淘汰）。
+ * 双层存储约定：
+ * - [STORAGE_TIER_AUTO_CACHE]：播放时自动边下边存，位于 `cacheDir/eav-cache/`，参与 LRU 自动淘汰；
+ * - [STORAGE_TIER_SAVED]：用户主动离线保存，位于 `filesDir/eav-saved/`，永久保留、不参与 LRU，支持用户手动管理。
  */
 @Entity(tableName = "cached_media")
 data class CachedMediaEntity(
@@ -26,9 +28,27 @@ data class CachedMediaEntity(
     val cacheFilePath: String,
     val lastAccessedAt: Long,
     val updatedAt: Long,
+    @ColumnInfo(defaultValue = "0")
+    val durationMs: Long = 0L,
+    @ColumnInfo(defaultValue = "'AUTO_CACHE'")
+    val storageTier: String = STORAGE_TIER_AUTO_CACHE,
+    @ColumnInfo(defaultValue = "0")
+    val previewCached: Boolean = false,
+    @ColumnInfo(defaultValue = "0")
+    val hasCover: Boolean = false,
+    @ColumnInfo(defaultValue = "0")
+    val hasPreview: Boolean = false,
 ) {
     val isFullyCached: Boolean
         get() = headerCached && chunkCount > 0 && cachedChunks >= chunkCount
+
+    val isSaved: Boolean
+        get() = storageTier == STORAGE_TIER_SAVED
+
+    companion object {
+        const val STORAGE_TIER_AUTO_CACHE = "AUTO_CACHE"
+        const val STORAGE_TIER_SAVED = "SAVED"
+    }
 }
 
 /**

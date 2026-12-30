@@ -1,7 +1,7 @@
 # EAVPlayer 里程碑规划（Milestones）
 
 状态标记：✅ 完成 · 🚧 进行中 · ⬜ 未开始
-更新日期：2026-12-26
+更新日期：2026-12-30
 
 总路线：**规格 → 核心库 → 服务端 → 视频入库 → 播放 → 流式 → 缓存/离完善化**
 每个里程碑结束时项目都处于「可构建、测试全绿、可演示」的状态。
@@ -178,15 +178,31 @@
 
 ---
 
-## ⬜ M4 — 缓存回放 / 离线与完善
+## ✅ M4 — 缓存回放 / 离线与完善
 
-- [ ] 缓存管理：LRU 淘汰、已缓存文件直接走 `FileChunkSource`（离线可播）
-- [ ] 设备密钥升级：API 33+ 在 AndroidKeyStore 内生成 X25519（TEE），`decap` lambda 换成
-      `KeyAgreement("X25519", "AndroidKeyStore")`，私钥不出安全硬件
-- [ ] 正式媒体库 UI：列表/封面缩略图（缩略图同样加密存储，Coil 自定义 Fetcher 解密）
-- [ ] 播放页增强（纯 Compose + `PlayerSurface`）：音量/亮度/滑动快进手势、倍速与画面比例切换
+> **实现与验收记录（2026-12-30）**：
+> - **格式与协议升级**（已同步 [EAV-SPEC-v0.md](EAV-SPEC-v0.md)）：
+>   - 容器内嵌加密封面：`flags` 新增 `FLAG_HAS_COVER (0x08)`，明文头 chunk 表后附 16B `coverRecord`（受头部 HMAC 保护），封面密文使用 `HKDF(Kc, "eav-cover-key" || fileUuid)` 加密紧跟 header 写入，完全向后兼容旧版无封面 `.eav`；`eav-cli` 支持 `--cover <image>` 嵌入任意封面；
+>   - 独立加密视频进度预览图包（`<id>.preview.eavp`）：服务端按时长自适应间隔用 `ffmpeg` 抽帧并打包为紧凑二进制 `EAVP`，使用 `HKDF(Kc, "eav-preview-key" || fileUuid)` 整包 AES-256-GCM 加密；播放页进入后一次性异步拉取并落盘密文，拖动进度条与左右滑手势全程二分查帧零网络请求。
+> - **双层本地存储（Room Schema v1 → v2 无损迁移）**：
+>   - 自动缓存（`cacheDir/eav-cache/`）：播放时边下边存（含 `.eav.cache`、`.preview.eavp`、封面密文），支持可配置容量的 LRU 自动淘汰（豁免活跃媒体）；
+>   - 手动保存（`filesDir/eav-saved/`）：用户主动离线保存完整 `.eav`（含内嵌封面区）+ `.preview.eavp`，永久保留不参与 LRU，支持自动缓存一键转存、断点续传、取消与手动管理；
+>   - 离线/在线直连 `FileChunkSource`：已完整保存或缓存的媒体直接本地 TEE/Keystore 解封信封并走 `FileChunkSource` 零网络起播。
+> - **设备密钥升级**：API 33+ 优先在 `AndroidKeyStore`（TEE）内生成 X25519 密钥对，通过 `KeyAgreement("X25519", "AndroidKeyStore")` + `Hpke.decapFromDh` 在硬件内完成 DH，私钥不出安全硬件，并兼容 API < 33 与旧版软件信封平滑过渡。
+> - **正式纯 Compose 单 Activity UI**：三标签底部导航（媒体库 / 离线缓存 / 设置与折叠开发者工具）、Coil 3 自定义 `EavCoverFetcher` 内存解密封面（禁用明文磁盘缓存）；播放页新增左右滑进度（联动悬浮预览图）、左滑亮度、右滑音量、双击控制、倍速（`0.5x–2.0x`）与画面比例切换（适应 / 裁剪 / 16:9 / 拉伸）。
+> - **测试与真机端到端验收（`P0110`，Android 17 / API 37，`911Mothers_2010W-480p.mp4` 66 MiB / 09:54）**：
+>   - 全量构建与单元测试全绿（`./gradlew :eav-core:test :eav-cli:build :server:test :app:testDebugUnitTest :app:assembleDebug`）；
+>   - 服务端入库实测 2.51s：`header=3064B`、内嵌封面密文 `7858B`、全片进度预览包密文 `265490B`（259 KiB），`/cover` 与 `/preview` 全程纯密文；
+>   - **真机发现并根治问题**：AndroidKeyStore 注册的 X25519 密钥协商算法名为 `"XDH"`（而非 Conscrypt 的 `"X25519"`），修复 `DeviceKeyManager` 优先使用 `KeyAgreement.getInstance("XDH", "AndroidKeyStore")` 后硬件 TEE 解封全链路通过；
+>   - **真机实测通过**：设置页确认 `AndroidKeyStore TEE X25519（私钥不出硬件）`；媒体库内嵌加密封面正常解密显示；播放出画流畅，左右滑手势实时展示悬浮预览图（`00:25 / 09:54 (+21s)`）且松手秒跳；点击保存到本地后自动搬迁并补齐至 `files/eav-saved/`（66M `.eav` + 259K `.preview.eavp`，`cache/` 无任何明文图片）；停服断网并强杀冷启动 App 后进入「离线缓存」页直连 `FileChunkSource` 播放（右上角显示 `已保存 · 离线`），`logcat *:E` 零异常。
 
-**验收**：飞行模式下播放已缓存视频；抓包看不到明文内容与密钥。
+- [x] 双层本地缓存与离线回放：`cacheDir` LRU 自动淘汰 + `filesDir` 手动永久保存 + 已缓存/已保存直走 `FileChunkSource`（离线可播）
+- [x] 容器内嵌加密封面（`FLAG_HAS_COVER` + `coverRecord` + `GET /api/files/{id}/cover` + `eav-cli --cover`）与独立加密进度预览图包（`EAVP` + `GET /api/files/{id}/preview` + 随缓存/保存落盘）
+- [x] 设备密钥升级：API 33+ 在 AndroidKeyStore 内生成 X25519（TEE），`decap` lambda 换成 `KeyAgreement("X25519", "AndroidKeyStore")` + `Hpke.decapFromDh`，私钥不出安全硬件
+- [x] 正式媒体库 UI：三标签纯 Compose 导航、加密封面 Coil 3 自定义 Fetcher 内存解密（零明文落盘）、本地离线与缓存管理页
+- [x] 播放页增强（纯 Compose + `PlayerSurface`）：音量/亮度/滑动快进手势（联动拖动预览图悬浮窗）、双击控制、倍速与画面比例切换
+
+**验收**：飞行模式下播放已保存/已缓存视频；抓包看不到明文内容、封面、预览图与密钥。
 
 ---
 
@@ -220,4 +236,4 @@ M0 ─▶ M1a ─▶ M1b ─▶ M1d
                       M5（可选增强）
 ```
 
-**当前进度**：M3（流式播放 + SQLite/Room 密文块缓存）已完成真机验收与正式部署；下一步进入 M4（离线缓存回放 / LRU 淘汰 / Keystore TEE X25519 / 正式媒体库 UI）。
+**当前进度**：M4（内嵌加密封面 / 独立加密进度预览包 / 双层存储与 LRU / Keystore TEE X25519 / 正式三标签 UI / 播放页手势与预览图）已完成开发、全量单测与测试视频端到端验证，APK 已产出，可装机实测飞行模式与手势体验。

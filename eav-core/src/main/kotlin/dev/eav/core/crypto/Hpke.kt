@@ -227,4 +227,21 @@ object Hpke {
         require(skRaw.size == 32) { "X25519 private key must be 32 bytes" }
         return dhkemDecap(suite, skRaw, enc)
     }
+
+    /**
+     * 硬件/外部 DH Decap 入口（供 AndroidKeyStore TEE X25519 KeyAgreement 使用）：
+     * 安全硬件只执行 X25519 DH 输出 32 字节 [dh]，此处校验非全零点并完成 RFC 9180 ExtractAndExpand。
+     */
+    fun decapFromDh(
+        dh: ByteArray,
+        enc: ByteArray,
+        pkR: ByteArray,
+        suite: Suite = SUITE_AES_256,
+    ): ByteArray {
+        require(dh.size == 32) { "X25519 DH output must be 32 bytes, got ${dh.size}" }
+        require(enc.size == 32) { "enc must be 32 bytes, got ${enc.size}" }
+        require(pkR.size == 32) { "pkR must be 32 bytes, got ${pkR.size}" }
+        if (dh.all { it == 0.toByte() }) error("X25519 shared secret is all-zero (low-order point)")
+        return extractAndExpand(suite, dh, enc + pkR)
+    }
 }

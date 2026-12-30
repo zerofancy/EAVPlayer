@@ -2,6 +2,8 @@ package dev.eav.server
 
 import dev.eav.core.EavConstants
 import dev.eav.core.crypto.Hpke
+import dev.eav.core.format.EavCover
+import dev.eav.core.format.EavPreviewPack
 import dev.eav.core.format.EavReader
 import dev.eav.core.format.SampleFraming
 import dev.eav.core.mp4.Mp4Parser
@@ -153,5 +155,23 @@ class VideoUploadTest {
         }
         assertEquals(doc.video!!.samples.size, videoSamples)
         assertEquals(doc.audio!!.samples.size, audioSamples)
+
+        // M4：验证内嵌封面与独立进度预览图包
+        assertTrue(header.hasCover, "视频入库应自动内嵌封面图")
+        val coverResp = client.get("/api/files/$mediaId/cover") { header(HttpHeaders.Authorization, auth) }
+        assertEquals(HttpStatusCode.OK, coverResp.status)
+        val encCover = coverResp.body<ByteArray>()
+        val coverEntry = header.cover!!
+        assertEquals(coverEntry.size, encCover.size)
+        val plainCover = EavCover.decrypt(contentKey, header.fileUuid, encCover)
+        assertTrue(plainCover.size > 100 && plainCover[0] == 0xFF.toByte() && plainCover[1] == 0xD8.toByte(), "解密封面应为有效 JPEG")
+
+        val previewResp = client.get("/api/files/$mediaId/preview") { header(HttpHeaders.Authorization, auth) }
+        assertEquals(HttpStatusCode.OK, previewResp.status)
+        val encPreview = previewResp.body<ByteArray>()
+        val previewPack = EavPreviewPack.decrypt(contentKey, header.fileUuid, encPreview)
+        assertTrue(previewPack.frames.size >= 2, "4 秒视频应至少生成 2 帧进度预览图，实际 ${previewPack.frames.size}")
+        val midFrame = previewPack.findNearestFrameBytes(2_000_000L)!!
+        assertTrue(midFrame.size > 100 && midFrame[0] == 0xFF.toByte() && midFrame[1] == 0xD8.toByte(), "预览帧应为有效 JPEG")
     }
 }
