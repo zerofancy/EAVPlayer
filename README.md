@@ -12,9 +12,9 @@
 | 模块 | 说明 |
 |---|---|
 | `eav-core` | 核心库（JVM/Android 共用）：HPKE、chunk 加解密、EAV 容器读写、样本分帧 |
-| `eav-cli` | 离线工具：`keygen` / `encrypt`（图片音频）/ `inspect` |
-| `server` | Ktor 服务端：登录、公钥注册、入库、header/key/data(Range) |
-| `app` | Android 客户端：设备密钥（Keystore 信封）、API 客户端、本地 EAV 播放器（Media3） |
+| `eav-cli` | 离线工具：`keygen` / `encrypt`（图片/音频/视频，支持 `--cover` 内嵌封面）/ `inspect` |
+| `server` | Ktor 服务端：登录、公钥注册、断点续传上传、入库、header/key/data(Range)、封面/进度预览包分发 |
+| `app` | Android 客户端（纯 Compose 单 Activity）：设备密钥（Keystore / TEE X25519）、API 客户端、流式与离线 EAV 播放器（Media3）、媒体库/离线/设置三标签 UI |
 
 ## 快速开始
 
@@ -45,8 +45,7 @@ EAV_PASSWORD=changeme ./gradlew :server:run
 | 局域网 | `http://192.168.5.42:39571` |
 | 本机模拟器 | `http://10.0.2.2:39571` |
 
-Android 端主界面是一个开发控制台：登录 → 生成/注册设备公钥 → 刷新媒体库 →
-拉取第一条并完成「HPKE 解封 → 头 MAC 校验 → chunk 解密 → 与服务端记录比对」全链路验证。
+Android 端为三标签（媒体库 / 离线缓存 / 设置）纯 Compose 界面：登录并注册设备公钥后即可浏览媒体库（加密封面显示）、流式起播、拖动进度（联动加密进度预览图）、保存离线回放；设置页保留折叠的开发者工具，可触发「HPKE 解封 → 头 MAC 校验 → chunk 解密 → 与服务端记录比对」全链路验证。
 
 ## 里程碑
 
@@ -56,11 +55,12 @@ Android 端主界面是一个开发控制台：登录 → 生成/注册设备公
 - [x] **M1a** eav-core：HPKE(X25519) + RFC 向量测试；chunk GCM；容器读写；blob 加密；CLI（keygen/encrypt/inspect）
 - [x] **M1b** 服务端：认证 / 公钥注册 / 入库(blob) / header / key / data(Range) + E2E 冒烟测试
 - [x] **M1d** Android 骨架：设备密钥管理（Keystore 信封）/ API 客户端 / 全链路验证控制台（播放器为占位）
+- [x] **M1e** 断点续传上传：会话式上传（幂等键 / 分块 PUT / complete / 限流 / 过期清理）+ 流式加密入库
 - [x] **M1c** 视频入库：MP4 remux（解析 moov/sample table，按 GOP 切 chunk，提取 csd）→ CLI `encrypt --kind video` + 会话上传视频
 - [x] **M2** Android 本地播放：`EavDataSource` + `EavExtractor` 接入 Media3（解密、音画同步、拖动验收通过）
 - [x] **M3** 流式播放：`HttpChunkSource`(Range) + SQLite/Room 边下边写缓存 + 拖动进度条（真机 4.86 GB 验收通过）
-- [ ] **M4** 缓存回放 / 离线模式（★ 当前下一步）；Keystore X25519（TEE）；正式媒体库 UI
-- [ ] **M5** 图片/音频完整浏览体验；（可选）自研 MediaCodec 播放内核、防截屏水印
+- [x] **M4** 缓存回放 / 离线模式：内嵌加密封面（`FLAG_HAS_COVER`）、独立加密进度预览图包（EAVP）、`cacheDir` LRU + `filesDir` 手动保存、Keystore TEE X25519、正式三标签 Compose UI 与播放页手势
+- [ ] **M5** 图片/音频完整浏览体验、解除 2GiB 单文件限制；（可选）自研 MediaCodec 播放内核、防截屏水印（★ 当前下一步）
 
 ## 设计要点（详见规格文档）
 
