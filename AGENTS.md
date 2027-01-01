@@ -22,5 +22,5 @@ EAVPlayer 是单用户私有云加密媒体播放器（CS 架构），包含 4 �
 - **规格与测试同步**：任何涉及 EAV 容器格式、样本分帧、密码学（HPKE / nonce / AAD / MAC）的变更，必须同步更新 `docs/EAV-SPEC-v0.md` 与对应单元测试。
 - **验收基线**：改动提交前运行 `./gradlew :eav-core:test :eav-cli:build :server:test :app:testDebugUnitTest :app:assembleDebug`，确保测试全绿、APK 可正常打包。
 - **服务端部署**：生产部署配置见 `docs/DEPLOY.md`，除非明确要求，不要修改本机 `eavplayer.service` 部署状态。
-- **应用更新发布**：Android 更新服务为 `https://zp.ntutn.top`（软件内部名 `eavplayer`）；版本号在 `app/build.gradle.kts`，发布说明在 `CHANGELOG.md`，发布用 `scripts/publish_release.py`。发布 Token 只放环境变量 `PUBLISH_TOKEN` 或被忽略的 `local.properties`（`app.updatePublishToken`），禁止入库或打印。
+- **应用更新发布**：Android 更新服务为 `https://zp.ntutn.top`（软件内部名 `eavplayer`）；版本号在 `app/build.gradle.kts`，发布说明在 `CHANGELOG.md`，发布用 `scripts/publish_release.py`（默认发布 release APK）。Release 签名走 Gradle Keyring：keystore 路径/别名放本地 `local.properties`（`keyringStoreFile` / `keyringKeyAlias`，本机为 `~/.android/keystores/ntutn.top`、别名 `key0`），密码存系统钥匙圈（`scripts/init-keyring-signing.sh` 初始化）；构建用 `./gradlew --no-configuration-cache :app:assembleRelease`。发布 Token 只放环境变量 `PUBLISH_TOKEN` 或被忽略的 `local.properties`（`app.updatePublishToken`）；禁止入库或打印。
 - **进度文档**：里程碑进度与验收记录维护在 `docs/MILESTONES.md`。

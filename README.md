@@ -54,12 +54,14 @@ Android 端为三标签（媒体库 / 离线缓存 / 设置）纯 Compose 界面
 ### 应用更新与发布
 
 - **客户端**：接入更新服务 `https://zp.ntutn.top`（软件内部名 `eavplayer`，包类型 `apk`，按 `versionCode` 比较）。设置页「应用更新」卡片支持手动检查与启动静默检查（可在设置页关闭）；发现新版本后应用内流式下载（SHA-256 校验）并交给系统安装，也可用浏览器下载。应用内更新仅在 64 位进程（ARM64 / X86_64）启用。
-- **发布**：先构建 APK，再执行发布脚本；版本号取自 `app/build.gradle.kts` 的 `versionCode` / `versionName`，发布说明取自 [CHANGELOG.md](CHANGELOG.md) 对应版本分节。发布 Token 只从环境变量 `PUBLISH_TOKEN` 或被 git 忽略的 `local.properties` 的 `app.updatePublishToken` 读取（由 zp.ntutn.top 管理后台签发，明文仅展示一次），不入库。
+- **发布**：先构建 Release APK，再执行发布脚本；版本号取自 `app/build.gradle.kts` 的 `versionCode` / `versionName`，发布说明取自 [CHANGELOG.md](CHANGELOG.md) 对应版本分节，默认发布 `app/build/outputs/apk/release/app-release.apk`。发布 Token 只从环境变量 `PUBLISH_TOKEN` 或被 git 忽略的 `local.properties` 的 `app.updatePublishToken` 读取（由 zp.ntutn.top 管理后台签发，明文仅展示一次），不入库。
 
   ```bash
-  ./gradlew :app:assembleDebug
+  ./gradlew --no-configuration-cache :app:assembleRelease
   python3 scripts/publish_release.py --notes-file CHANGELOG.md
   ```
+
+- **Release 签名**：使用 Gradle Keyring 0.2。keystore 路径 / 别名放在本地 `local.properties`（`keyringStoreFile` / `keyringKeyAlias`，本机为 `~/.android/keystores/ntutn.top`、别名 `key0`），密码存于系统钥匙圈，不进入仓库或命令行；可用 `./scripts/init-keyring-signing.sh` 初始化，CI 可注入 `SIGN_STORE_PASSWORD` / `SIGN_KEY_PASSWORD`。校验签名配置用 `./gradlew --no-configuration-cache :app:verifyReleaseSigning`，临时关闭签名用 `-PkeyringSigning=false`（产物未签名）。签名身份变更后（如 0.2.0 调试包 → 0.2.1 正式包）需先卸载旧包再安装一次，之后即可应用内更新。
 
 ## 里程碑
 
@@ -74,7 +76,7 @@ Android 端为三标签（媒体库 / 离线缓存 / 设置）纯 Compose 界面
 - [x] **M2** Android 本地播放：`EavDataSource` + `EavExtractor` 接入 Media3（解密、音画同步、拖动验收通过）
 - [x] **M3** 流式播放：`HttpChunkSource`(Range) + SQLite/Room 边下边写缓存 + 拖动进度条（真机 4.86 GB 验收通过）
 - [x] **M4** 缓存回放 / 离线模式：内嵌加密封面（`FLAG_HAS_COVER`）、独立加密进度预览图包（EAVP）、`cacheDir` LRU + `filesDir` 手动保存、Keystore TEE X25519、正式三标签 Compose UI 与播放页手势
-- [x] **应用更新服务**：接入 `zp.ntutn.top`（KMP Updater v0.6.0：设置页检查更新 / 启动静默检查 / 应用内下载与 SHA-256 校验 / 系统安装），发布 0.2.0
+- [x] **应用更新服务**：接入 `zp.ntutn.top`（KMP Updater v0.6.0：设置页检查更新 / 启动静默检查 / 应用内下载与 SHA-256 校验 / 系统安装），首个正式签名版 0.2.1 已发布
 - [ ] **M5** 图片/音频完整浏览体验、解除 2GiB 单文件限制；（可选）自研 MediaCodec 播放内核、防截屏水印（★ 当前下一步）
 
 ## 设计要点（详见规格文档）

@@ -218,6 +218,9 @@
 - [x] `scripts/publish_release.py`：APK 经 R2 直传 + 幂等分发发布，读取 `CHANGELOG.md` 版本分节作为更新说明
 - [x] 发布首个版本：distributionId `50` / packageId `62`，R2 `eavplayer-0.2.0.apk`（29,240,479 B，SHA-256 `a97471cd1078da52395830a05ac6fa6002ab6bff4f03cb98db9eb36cd427dbdf`）
 - [x] 验证：`GET /api/v1/updates?software=eavplayer&os=Android&arch={ARM64,X86_64}&packageType=apk` 均返回 200 且 versionCode=2；下载文件 SHA-256 与发布值一致；真机 `NX888J` 安装 0.2.0 后设置页显示当前版本、手动检查提示「当前已是最新版本」；全量验收基线通过（`:eav-core:test :eav-cli:build :server:test :app:testDebugUnitTest :app:assembleDebug`）
+- [x] 首个正式签名发布（0.2.1 / `versionCode 3`）：接入 Gradle Keyring release 签名（共享 keystore `~/.android/keystores/ntutn.top`、别名 `key0`，密码存系统钥匙圈；keystore 路径/别名在本地 `local.properties`）；distributionId `51` / packageId `63`，R2 `eavplayer-0.2.1.apk`（20,783,542 B，SHA-256 `734e710d72b61b11ca06346c4f1177924fc14c22eb54303ebd67b4ce03f15d60`）
+- [x] 验证：更新检测 API 返回 0.2.1（`versionCode=3`），下载文件 SHA-256 一致；Release APK 经 `apksigner` 校验为 V2 签名（证书 SHA-256 `7202b06d…`，与 `key0` 一致）；`:app:assembleRelease` 与全量验收基线通过
+- [x] 签名迁移说明：0.2.0 为 debug 签名、0.2.1 为 release 签名，已安装 0.2.0 调试包的设备需先卸载再安装 0.2.1（一次），此后 release → release 可正常应用内更新
 
 **验收**：设置页可检查更新；发布新版本后旧版客户端能发现更新并应用内下载/安装；全量测试与 `assembleDebug` 通过。
 
@@ -253,4 +256,4 @@ M0 ─▶ M1a ─▶ M1b ─▶ M1d
                       M5（可选增强）
 ```
 
-**当前进度**：M4（内嵌加密封面 / 独立加密进度预览包 / 双层存储与 LRU / Keystore TEE X25519 / 正式三标签 UI / 播放页手势与预览图）已完成开发、全量单测与测试视频端到端验证；应用更新服务已接入（KMP Updater v0.6.0，0.2.0 已发布，真机验证通过）；下一步 M5。
+**当前进度**：M4（内嵌加密封面 / 独立加密进度预览包 / 双层存储与 LRU / Keystore TEE X25519 / 正式三标签 UI / 播放页手势与预览图）已完成开发、全量单测与测试视频端到端验证；应用更新服务已接入（KMP Updater v0.6.0），首个正式签名版 0.2.1 已发布；下一步 M5。

@@ -3,6 +3,7 @@ agp = "9.5.3"
 kotlin = "2.5.0"
 ksp = "2.3.16"
 shadow = "9.6.1"
+gradle-keyring = "0.2"
 
 bouncycastle = "1.87"
 kotlinx-coroutines = "1.11.0"
@@ -77,3 +78,4 @@ kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", versi
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 room = { id = "androidx.room", version.ref = "room" }
 shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }
+keyring = { id = "me.okonecny.gradle-keyring", version.ref = "gradle-keyring" }

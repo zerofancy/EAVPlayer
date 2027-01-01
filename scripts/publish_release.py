@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = "https://zp.ntutn.top"
 DEFAULT_SOFTWARE = "eavplayer"
-DEFAULT_APK = ROOT / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+DEFAULT_APK = ROOT / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
 ANDROID_TARGETS = [
     {"os": "Android", "arch": "ARM64"},
     {"os": "Android", "arch": "X86_64"},
@@ -186,7 +186,7 @@ def error_code_from_body(body: bytes) -> str | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Upload and publish an EAVPlayer APK via R2 to the update service.")
-    parser.add_argument("--file", default=str(DEFAULT_APK), help="Path to the APK (default: app-debug.apk)")
+    parser.add_argument("--file", default=str(DEFAULT_APK), help="Path to the APK (default: app-release.apk)")
     parser.add_argument("--filename", help="Filename registered in R2 (default: eavplayer-<versionName>.apk)")
     parser.add_argument("--title", help="Distribution title (default: 'EAVPlayer <versionName>')")
     parser.add_argument("--package-name", help="Package display name (default: 'EAVPlayer <versionName> Android 通用 APK')")
