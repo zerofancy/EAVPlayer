@@ -22,8 +22,8 @@ android {
         applicationId = "dev.eav.player"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildFeatures {
@@ -71,6 +71,9 @@ dependencies {
 
     // 加密封面加载（Coil 3 + 自定义 Fetcher）
     implementation(libs.coil.compose)
+
+    // 应用更新（更新服务 https://zp.ntutn.top，软件内部名 eavplayer）
+    implementation(libs.kmp.updater.compose)
 
     // 本地持久化（SQLite + Room）
     implementation(libs.androidx.room.runtime)

@@ -43,8 +43,11 @@ import dev.eav.player.data.cache.RoomMediaCacheStore
 import dev.eav.player.data.db.EavDatabase
 import dev.eav.player.net.ApiClient
 import dev.eav.player.net.MediaItem
+import dev.eav.player.update.EavUpdateScope
 import dev.eav.player.ui.cover.ContentKeyMemoryCache
 import dev.eav.player.ui.cover.createEavImageLoader
+import top.ntutn.updater.UpdateVersion
+import top.ntutn.updater.compose.UpdateController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +60,7 @@ import java.io.File
 class MainActivity : ComponentActivity() {
 
     private var pendingPlayPath by mutableStateOf<String?>(null)
+    private var foreground by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,12 +69,31 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             EavPlayerTheme {
-                EavPlayerApp(
-                    pendingPlayPath = pendingPlayPath,
-                    onConsumePendingPlayPath = { pendingPlayPath = null },
-                )
+                EavUpdateScope(
+                    activity = this@MainActivity,
+                    foreground = foreground,
+                ) { controller, version, autoCheck, onAutoCheckChange ->
+                    EavPlayerApp(
+                        pendingPlayPath = pendingPlayPath,
+                        onConsumePendingPlayPath = { pendingPlayPath = null },
+                        updateController = controller,
+                        updateVersion = version,
+                        autoCheckUpdates = autoCheck,
+                        onAutoCheckUpdatesChange = onAutoCheckChange,
+                    )
+                }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        foreground = false
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -118,6 +141,10 @@ private fun EavPlayerTheme(content: @Composable () -> Unit) {
 private fun EavPlayerApp(
     pendingPlayPath: String?,
     onConsumePendingPlayPath: () -> Unit,
+    updateController: UpdateController?,
+    updateVersion: UpdateVersion,
+    autoCheckUpdates: Boolean,
+    onAutoCheckUpdatesChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val appCtx = remember(context) { context.applicationContext }
@@ -350,6 +377,10 @@ private fun EavPlayerApp(
                                 }
                             },
                             logs = logs,
+                            updateController = updateController,
+                            updateVersion = updateVersion,
+                            autoCheckUpdates = autoCheckUpdates,
+                            onAutoCheckUpdatesChange = onAutoCheckUpdatesChange,
                             onLoginAndSync = ::loginAndSync,
                             onLogout = {
                                 token = null

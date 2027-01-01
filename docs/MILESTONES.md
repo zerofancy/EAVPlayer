@@ -206,6 +206,23 @@
 
 ---
 
+## ✅ 应用更新服务接入（2027-01-02）
+
+**目标**：Android 客户端接入私有更新服务 [zp.ntutn.top](https://zp.ntutn.top)，支持应用内检查更新、下载校验与安装；并提供可复用的发布脚本。
+
+- [x] 在更新服务注册软件 `eavplayer`（展示名 `EAVPlayer`）并签发发布 Token（365 天、含 R2 权限；明文仅存于被忽略的 `local.properties`，不入库）
+- [x] 客户端接入 KMP Updater `v0.6.0`（JitPack）：按已安装 `versionCode` 比较，仅 64 位进程启用
+- [x] 设置页「应用更新」卡片：当前版本、手动检查更新、启动时自动检查开关（`AppPreferences.autoCheckUpdates`，默认开启）
+- [x] 发现新版本后应用内流式下载（SHA-256 校验）并交给系统安装，含安装权限引导与浏览器下载回退（`AndroidUpdateHost` 挂载在应用根）
+- [x] 版本升级至 `0.2.0`（`versionCode 2`）
+- [x] `scripts/publish_release.py`：APK 经 R2 直传 + 幂等分发发布，读取 `CHANGELOG.md` 版本分节作为更新说明
+- [x] 发布首个版本：distributionId `50` / packageId `62`，R2 `eavplayer-0.2.0.apk`（29,240,479 B，SHA-256 `a97471cd1078da52395830a05ac6fa6002ab6bff4f03cb98db9eb36cd427dbdf`）
+- [x] 验证：`GET /api/v1/updates?software=eavplayer&os=Android&arch={ARM64,X86_64}&packageType=apk` 均返回 200 且 versionCode=2；下载文件 SHA-256 与发布值一致；真机 `NX888J` 安装 0.2.0 后设置页显示当前版本、手动检查提示「当前已是最新版本」；全量验收基线通过（`:eav-core:test :eav-cli:build :server:test :app:testDebugUnitTest :app:assembleDebug`）
+
+**验收**：设置页可检查更新；发布新版本后旧版客户端能发现更新并应用内下载/安装；全量测试与 `assembleDebug` 通过。
+
+---
+
 ## ⬜ M5 — 体验与对抗增强（可选）
 
 - [ ] 图片浏览（原图/滑动）与音频播放完整体验
@@ -236,4 +253,4 @@ M0 ─▶ M1a ─▶ M1b ─▶ M1d
                       M5（可选增强）
 ```
 
-**当前进度**：M4（内嵌加密封面 / 独立加密进度预览包 / 双层存储与 LRU / Keystore TEE X25519 / 正式三标签 UI / 播放页手势与预览图）已完成开发、全量单测与测试视频端到端验证，APK 已产出，可装机实测飞行模式与手势体验。
+**当前进度**：M4（内嵌加密封面 / 独立加密进度预览包 / 双层存储与 LRU / Keystore TEE X25519 / 正式三标签 UI / 播放页手势与预览图）已完成开发、全量单测与测试视频端到端验证；应用更新服务已接入（KMP Updater v0.6.0，0.2.0 已发布，真机验证通过）；下一步 M5。

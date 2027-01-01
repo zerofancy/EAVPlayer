@@ -17,6 +17,7 @@ media3 = "1.11.1"
 room = "2.8.5"
 sqlite = "2.7.1"
 coil = "3.3.0"
+updater = "v0.6.0"
 
 [libraries]
 # 核心 / 通用
@@ -64,6 +65,9 @@ androidx-sqlite-bundled-jvm = { module = "androidx.sqlite:sqlite-bundled-jvm", v
 
 # 图片加载（Coil 3 核心，不引入 OkHttp）
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
+
+# 应用更新（KMP Updater，更新检测 / 流式下载 / 校验 / Android 安装）
+kmp-updater-compose = { module = "com.github.zerofancy.updater-suite:kmp-updater-compose", version.ref = "updater" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

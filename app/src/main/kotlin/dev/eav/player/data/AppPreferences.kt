@@ -22,10 +22,18 @@ class AppPreferences(context: Context) {
             prefs.edit().putLong(KEY_MAX_AUTO_CACHE_BYTES, value).apply()
         }
 
+    /** 启动时静默检查应用更新（发现新版本才提示）。 */
+    var autoCheckUpdates: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, value).apply()
+        }
+
     companion object {
         private const val PREFS_NAME = "eav_player_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_MAX_AUTO_CACHE_BYTES = "max_auto_cache_bytes"
+        private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
         const val DEFAULT_SERVER_URL = "https://eavplayer.ntutn.top/"
 
         val CACHE_LIMIT_OPTIONS: List<Pair<String, Long>> = listOf(
